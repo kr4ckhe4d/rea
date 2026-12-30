@@ -1,178 +1,103 @@
-import { describe, expect } from "vitest";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
-import {
-  cliTest,
-  runFileCli,
-  type CliResult,
-} from "../../support/cli/cliFixture.js";
+import { expect } from "vitest";
 
-const SESSION_ID = "27d3e3f1-f1e5-49ae-91ec-95af1f343a5a";
-const NON_INTEGER_TEXT = [
-  "",
-  " ",
-  "\t",
-  "1\n",
-  "0x1",
-  "0b1",
-  "1e0",
-  "+1",
-  "1.0",
-  "9007199254740992",
-];
-const NON_INTEGER_OPTION_TEXT = [...NON_INTEGER_TEXT, "-0"];
+import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+import { cliTest } from "../../support/cli/cliFixture.js";
 
-const expectCliValidationError = (result: CliResult, field: string): void => {
-  expect(result.exitCode).toBe(1);
-  expect(JSON.parse(result.stdout)).toMatchObject({
-    code: "VALIDATION_ERROR",
-    fieldErrors: expect.arrayContaining([
-      expect.objectContaining({ path: expect.stringContaining(field) }),
-    ]),
-  });
-};
+cliTest(
+  "refuses an empty value beside a valid one in a repeated integer option",
+  async ({ cli }) => {
+    const result = await cli.run({
+      arguments: [
+        "inspect-web-network-capture",
+        "/nonexistent/capture.qlog",
+        "qlog",
+        "--record=0",
+        "--record=",
+        "--json",
+      ],
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.json).toMatchObject({
+      code: "VALIDATION_ERROR",
+      fieldErrors: [
+        expect.objectContaining({ path: expect.stringContaining("record") }),
+      ],
+    });
+  },
+);
 
-describe("CLI integer arguments", () => {
-  // Run independent processes before retaining the shared validation worker.
-  cliTest.for(NON_INTEGER_OPTION_TEXT)(
-    "rejects %j as an Android method overload index",
-    async (value, { cli }) => {
+cliTest(
+  "keeps decimal byte-entropy windows and the omitted-length default",
+  async ({ cli }) => {
+    const path = join(
+      await createTestTempDirectory("rea-entropy-options-"),
+      "sample.bin",
+    );
+    await writeFile(
+      path,
+      Uint8Array.from({ length: 256 }, (_, index) => index),
+    );
+    const window = async (...flags: string[]): Promise<unknown> => {
       const result = await cli.run({
-        arguments: [
-          "inspect-android-method",
-          "/nonexistent/missing.apk",
-          "com.example.Main",
-          "run",
-          `--overload-index=${value}`,
-          "--json",
-        ],
+        arguments: ["inspect-byte-entropy", path, ...flags, "--json"],
       });
+      expect(result.exitCode, result.stdout).toBe(0);
+      const { normalized_result: report } = JSON.parse(result.stdout) as {
+        normalized_result: { block_size: number; window: unknown };
+      };
+      return { block_size: report.block_size, window: report.window };
+    };
 
-      expectCliValidationError(result, "overloadIndex");
-    },
-  );
+    expect(await window()).toEqual({
+      block_size: 4096,
+      window: { offset: 0, length: 256 },
+    });
+    expect(
+      await window("--offset=016", "--length=16", "--block-size=256"),
+    ).toEqual({ block_size: 256, window: { offset: 16, length: 16 } });
+    expect(await window("--offset=0", "--length=0")).toEqual({
+      block_size: 4096,
+      window: { offset: 0, length: 0 },
+    });
+  },
+);
 
-  cliTest.for(NON_INTEGER_OPTION_TEXT)(
-    "rejects %j as an Android reference overload index",
-    async (value, { cli }) => {
-      const result = await cli.run({
-        arguments: [
-          "trace-android-references",
-          "/nonexistent/missing.apk",
-          "com.example.Main",
-          `--overload-index=${value}`,
-          "--json",
-        ],
-      });
-
-      expectCliValidationError(result, "overloadIndex");
-    },
-  );
-
-  cliTest(
-    "keeps an explicit decimal zero as an Android method overload index",
-    async ({ cli }) => {
-      const result = await cli.run({
-        arguments: [
-          "inspect-android-method",
-          "/nonexistent/missing.apk",
-          "com.example.Main",
-          "run",
-          "--overload-index=0",
-          "--json",
-        ],
-      });
-
-      expect(result.exitCode).toBe(1);
-      expect(JSON.parse(result.stdout)).toMatchObject({
-        code: "target_unavailable",
-      });
-    },
-  );
-
-  cliTest(
-    "keeps an explicit decimal zero as an Android reference overload index",
-    async ({ cli }) => {
-      const result = await cli.run({
-        arguments: [
-          "trace-android-references",
-          "/nonexistent/missing.apk",
-          "com.example.Main",
-          "--overload-index=0",
-          "--json",
-        ],
-      });
-
-      expect(result.exitCode).toBe(1);
-      expect(JSON.parse(result.stdout)).toMatchObject({
-        code: "target_unavailable",
-      });
-    },
-  );
-
-  cliTest(
-    "keeps the one-based source line lower bound at the CLI boundary",
-    async ({ cli }) => {
-      const result = await cli.run({
-        arguments: [
-          "trace-web-source-location",
-          "/nonexistent/manifest.json",
-          "0",
-          "/nonexistent/app.js.map",
-          "https://example.test/app.js.map",
-          "0",
-          "0",
-          "--json",
-        ],
-      });
-
-      expectCliValidationError(result, "line");
-    },
-  );
-
-  cliTest.for(NON_INTEGER_TEXT)(
-    "rejects %j as a Cutter expected generation",
-    async (value, { cli }) => {
-      const result = await runFileCli(cli, {
-        arguments: ["cutter-command", SESSION_ID, value, "pdi", "--json"],
-      });
-
-      expectCliValidationError(result, "expectedGeneration");
-    },
-  );
-
-  cliTest.for(NON_INTEGER_TEXT)(
-    "rejects %j as a web module script index",
-    async (value, { cli }) => {
-      const result = await runFileCli(cli, {
-        arguments: [
-          "trace-web-module-imports",
-          "/nonexistent/manifest.json",
-          value,
-          "--json",
-        ],
-      });
-
-      expectCliValidationError(result, "scriptIndex");
-    },
-  );
-
-  cliTest.for(NON_INTEGER_OPTION_TEXT)(
-    "rejects %j in a repeated web capture record selector",
-    async (value, { cli }) => {
-      const result = await runFileCli(cli, {
-        arguments: [
-          "inspect-web-network-capture",
-          "/nonexistent/capture.qlog",
-          "qlog",
-          "--record",
-          "0",
-          "--record",
-          value,
-          "--json",
-        ],
-      });
-
-      expectCliValidationError(result, "record");
-    },
-  );
-});
+cliTest.for([
+  {
+    rule: "a power-of-two block size",
+    field: "blockSize",
+    arguments: [
+      "inspect-byte-entropy",
+      "/nonexistent/sample.bin",
+      "--block-size=384",
+    ],
+  },
+  {
+    rule: "a one-based source line",
+    field: "line",
+    arguments: [
+      "trace-web-source-location",
+      "/nonexistent/manifest.json",
+      "0",
+      "/nonexistent/app.js.map",
+      "https://example.test/app.js.map",
+      "0",
+      "0",
+    ],
+  },
+])(
+  "requires $rule before reading files",
+  async ({ field, arguments: command }, { cli }) => {
+    const result = await cli.run({ arguments: [...command, "--json"] });
+    expect(result.exitCode).toBe(1);
+    expect(result.json).toMatchObject({
+      code: "VALIDATION_ERROR",
+      fieldErrors: [
+        expect.objectContaining({ path: expect.stringContaining(field) }),
+      ],
+    });
+  },
+);

@@ -1,16 +1,26 @@
+import {
+  canonicalOutputSchema,
+  withCanonicalOutputSchema,
+} from "../fixtures/canonicalOutputSchema.js";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { expect } from "vitest";
+
+import { closedAfterTest } from "../support/closedAfterTest.js";
 import { createEvidence, parseEvidence } from "../../src/domain/evidence.js";
 import { wasmInterfaceComparisonSchema } from "../../src/contracts/wasm/wasmComparisonContracts.js";
 import { composeBinarySession } from "../../src/application/binary/BinarySessionComposition.js";
 import { AnalysisProviderRegistry } from "../../src/application/binary/AnalysisProviderRegistry.js";
+import { parseWabtWat } from "../../src/wasm/WabtWat.js";
 import { createServer } from "../../src/server/createServer.js";
-import { wasmArtifactFixture } from "../fixtures/wasm/artifact.js";
+import {
+  wasmArtifactFixture,
+  wasmEvidenceFixture,
+} from "../fixtures/wasm/artifact.js";
 import { cliTest } from "../support/cli/cliFixture.js";
 import { createTestTempDirectory } from "../fixtures/temporaryDirectory.js";
+import { linkFixtureClient } from "../support/mcp/mcpFixture.js";
 
 cliTest(
   "compares portable Evidence identically through CLI and retained MCP with schema/provenance",
@@ -33,8 +43,6 @@ cliTest(
           },
         ],
       };
-      // The left source predates optional-metadata coverage fields and the
-      // tolerant custom-section profile. Portable Evidence remains readable.
       const {
         debug_name_metadata: _debugNames,
         custom_section_warnings: _warnings,
@@ -87,68 +95,102 @@ cliTest(
         },
       },
     });
-    const session = composeBinarySession(new AnalysisProviderRegistry([]));
-    const server = createServer({ kind: "session", session });
-    const client = new Client({ name: "wasm-interface-parity", version: "1" });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    try {
-      await server.connect(st);
-      await client.connect(ct);
-      const tool = (await client.listTools()).tools.find(
-        (t) => t.name === "compare_wasm_interfaces",
-      );
-      if (tool?.outputSchema === undefined)
-        throw new Error("Missing comparison schema");
-      const outputSchema: Record<string, unknown> = tool.outputSchema;
-      const ajv = new Ajv2020({ strict: false, validateFormats: false });
-      expect(ajv.validate(tool.inputSchema, input)).toBe(true);
-      expect(ajv.validate(tool.inputSchema, { left, right })).toBe(false);
-      const mcp = await client.callTool(
-        { name: tool.name, arguments: input },
-        { toolDefinition: tool },
-      );
-      expect(mcp.isError, JSON.stringify(mcp)).not.toBe(true);
-      expect(
-        ajv.validate(outputSchema, mcp.structuredContent),
-        JSON.stringify(ajv.errors),
-      ).toBe(true);
-      const mcpEvidence = parseEvidence(mcp.structuredContent);
-      expect(mcpEvidence.normalized_result).toEqual(cliReport);
-      expect(mcpEvidence.evidence_id).toBe(cliEvidence.evidence_id);
-      expect(mcpEvidence.evidence_links).toEqual([
-        left.evidence_id,
-        right.evidence_id,
-      ]);
-      const retained = await client.callTool(
-        {
-          name: tool.name,
-          arguments: {
-            scope: "both",
-            left: { kind: "retained-evidence", evidence_id: left.evidence_id },
-            right: {
-              kind: "retained-evidence",
-              evidence_id: right.evidence_id,
-            },
+    const session = closedAfterTest(
+      composeBinarySession(new AnalysisProviderRegistry([])),
+    );
+    const server = closedAfterTest(createServer({ kind: "session", session }));
+    const client = closedAfterTest(
+      await linkFixtureClient(server, {
+        name: "wasm-interface-parity",
+        version: "1",
+      }),
+    );
+    const tool = (await client.listTools()).tools.find(
+      (t) => t.name === "compare_wasm_interfaces",
+    );
+    if (tool === undefined) throw new Error("Missing comparison schema");
+    const outputSchema: Record<string, unknown> = canonicalOutputSchema(
+      tool.name,
+    );
+    const ajv = new Ajv2020({ strict: false, validateFormats: false });
+    expect(ajv.validate(tool.inputSchema, input)).toBe(true);
+    expect(ajv.validate(tool.inputSchema, { left, right })).toBe(false);
+    const mcp = await client.callTool(
+      { name: tool.name, arguments: input },
+      { toolDefinition: withCanonicalOutputSchema(tool) },
+    );
+    expect(mcp.isError, JSON.stringify(mcp)).not.toBe(true);
+    expect(
+      ajv.validate(outputSchema, mcp.structuredContent),
+      JSON.stringify(ajv.errors),
+    ).toBe(true);
+    const mcpEvidence = parseEvidence(mcp.structuredContent);
+    expect(mcpEvidence.normalized_result).toEqual(cliReport);
+    expect(mcpEvidence.evidence_id).toBe(cliEvidence.evidence_id);
+    expect(mcpEvidence.evidence_links).toEqual([
+      left.evidence_id,
+      right.evidence_id,
+    ]);
+    const retained = await client.callTool(
+      {
+        name: tool.name,
+        arguments: {
+          scope: "both",
+          left: { kind: "retained-evidence", evidence_id: left.evidence_id },
+          right: {
+            kind: "retained-evidence",
+            evidence_id: right.evidence_id,
           },
         },
-        { toolDefinition: tool },
+      },
+      { toolDefinition: withCanonicalOutputSchema(tool) },
+    );
+    expect(retained.isError).not.toBe(true);
+    expect(parseEvidence(retained.structuredContent).evidence_id).toBe(
+      mcpEvidence.evidence_id,
+    );
+    const invalid = await client.callTool(
+      {
+        name: tool.name,
+        arguments: { ...input, scope: "all" },
+      },
+      { toolDefinition: withCanonicalOutputSchema(tool) },
+    );
+    expect(invalid.isError).toBe(true);
+  },
+);
+
+cliTest(
+  "does not report colliding debug identifiers as unchanged after a signature change",
+  async ({ cli }) => {
+    const input = (parameter: string) => {
+      return wasmEvidenceFixture(
+        parseWabtWat(
+          `(module (func $same (param i32)) (func $same (param ${parameter})) (export "first" (func $same)) (export "second" (func $same)))`,
+        ).interface,
       );
-      expect(retained.isError).not.toBe(true);
-      expect(parseEvidence(retained.structuredContent).evidence_id).toBe(
-        mcpEvidence.evidence_id,
-      );
-      const invalid = await client.callTool(
-        {
-          name: tool.name,
-          arguments: { ...input, scope: "all" },
-        },
-        { toolDefinition: tool },
-      );
-      expect(invalid.isError).toBe(true);
-    } finally {
-      await client.close();
-      await server.close();
-      await session.close();
-    }
+    };
+    const root = await createTestTempDirectory("rea-wasm-colliding-names-");
+    const path = join(root, "input.json");
+    await writeFile(
+      path,
+      JSON.stringify({
+        left: input("i32"),
+        right: input("i64"),
+        scope: "both",
+      }),
+    );
+    const result = await cli.run({
+      arguments: ["compare-wasm-interfaces", path, "--json"],
+    });
+    expect(result.exitCode, result.stderr).toBe(0);
+    const report = wasmInterfaceComparisonSchema.parse(
+      parseEvidence(result.json).normalized_result,
+    );
+    expect(report.changes.map(({ state }) => state)).toEqual([
+      "unknown",
+      "unknown",
+    ]);
+    expect(report.summary.unchanged).toBe(0);
   },
 );

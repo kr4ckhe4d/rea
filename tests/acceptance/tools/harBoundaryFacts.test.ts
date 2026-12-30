@@ -4,90 +4,65 @@ import { join } from "node:path";
 import { expect } from "vitest";
 
 import { parseEvidence } from "../../../src/domain/evidence.js";
+import { PACKAGE_METADATA } from "../../../src/generatedPackageMetadata.js";
 import { webNetworkCaptureSchema } from "../../../src/domain/webNetworkCapture.js";
 import { historicalHar } from "../../fixtures/historicalHar.js";
-import { connectLocalToolsMcp } from "../../fixtures/localToolsMcp.js";
 import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { cliTest } from "../../support/cli/cliFixture.js";
+import { issuesByContractField } from "../../support/cli/cliIssueFields.js";
 
 cliTest(
   "refuses malformed HAR schema facts before record selection through CLI and MCP",
   async ({ cli }) => {
     const root = await createTestTempDirectory("rea-har-timing-facts-");
-    const { call } = await connectLocalToolsMcp();
+    const call = await cli.sharedMcpCall?.();
+    if (call === undefined) throw new Error("Expected a stdio MCP session");
     const fixture = historicalHar();
     const entry = fixture.log.entries[0];
     if (entry === undefined) throw new Error("fixture missing");
-    const malformedEntries = [
-      { label: "null-timings", fields: { timings: null }, field: "timings" },
-      {
-        label: "negative-timings",
-        fields: { timings: { send: 0, wait: -2, receive: 0 } },
-        field: "timings/wait",
-      },
-      { label: "null-cache", fields: { cache: null }, field: "cache" },
-      { label: "negative-time", fields: { time: -1 }, field: "time" },
-    ];
-    const malformedCaptures = [
-      ...malformedEntries.map(({ label, fields, field }) => ({
-        label,
-        log: { ...fixture.log, entries: [entry, { ...entry, ...fields }] },
-        pointer: `/log/entries/1/${field}`,
-      })),
-      {
-        label: "negative-page-time",
-        log: {
-          ...fixture.log,
-          pages: [
-            {
-              startedDateTime: entry.startedDateTime,
-              id: "page_0",
-              title: "fixture",
-              pageTimings: { onLoad: -0.5 },
-            },
-          ],
-        },
-        pointer: "/log/pages/0/pageTimings/onLoad",
-      },
-    ];
-    for (const { label, log, pointer } of malformedCaptures) {
-      const text = JSON.stringify({ log });
-      const path = join(root, `${label}.har`);
-      await writeFile(path, text);
-      const output = await cli.run({
-        arguments: [
-          "inspect-web-network-capture",
-          path,
-          "har",
-          "--record",
-          "0",
-          "--json",
+    const log = { ...fixture.log, entries: [entry, { ...entry, cache: null }] };
+    const text = JSON.stringify({ log });
+    const path = join(root, "malformed.har");
+    await writeFile(path, text);
+    const invocation = {
+      arguments: [
+        "inspect-web-network-capture",
+        path,
+        "har",
+        "--record",
+        "0",
+        "--json",
+      ],
+    };
+    const output = await cli.run({
+      ...invocation,
+      freshProcess: true,
+    });
+    expect(output.exitCode).toBe(1);
+    const expected = {
+      code: "invalid_request",
+      details: {
+        issues: [
+          {
+            path: ["capture_path", "/log/entries/1/cache"],
+            reason: "invalid_format",
+          },
         ],
-      });
-      expect(output.exitCode).toBe(1);
-      const expected = {
-        code: "invalid_request",
-        details: {
-          issues: [
-            {
-              path: ["capture_path", pointer],
-              reason: "invalid_format",
-            },
-          ],
-        },
-      };
-      expect(output.json).toMatchObject(expected);
-      expect(output.json).not.toHaveProperty("evidence_id");
-      const reply = await call("inspect_web_network_capture", {
-        capture_path: path,
-        format: "har",
-        record_ordinals: [0],
-      });
-      expect(reply.isError).toBe(true);
-      expect(parseMcpToolError(reply).error).toMatchObject(expected);
-      expect(await readFile(path, "utf8")).toBe(text);
-    }
+      },
+    };
+    expect(
+      issuesByContractField(output.json, { capturePath: "capture_path" }),
+    ).toMatchObject(expected);
+    expect(output.json).not.toHaveProperty("evidence_id");
+    const reply = await call("inspect_web_network_capture", {
+      capture_path: path,
+      format: "har",
+      record_ordinals: [0],
+    });
+    expect(reply.isError).toBe(true);
+    expect(parseMcpToolError(reply).error).toMatchObject(expected);
+    expect(await readFile(path, "utf8")).toBe(text);
   },
 );
 
@@ -105,7 +80,6 @@ cliTest(
         text: Buffer.from('{"theme":"dark"}').toString("base64"),
         encoding: "base64",
       },
-      // Unknown encodings remain opaque even if their representation looks like JSON.
       {
         path: "opaque",
         text: '{"theme":"opaque-marker"}',
@@ -144,7 +118,7 @@ cliTest(
     const evidence = parseEvidence(output.json);
     const capture = webNetworkCaptureSchema.parse(evidence.normalized_result);
     expect(capture.decoder.version).toBe(
-      "har-schema@2.0.0;har-schema-corrections@1;jsonc-parser@3.3.1;lossless-json@4.3.1",
+      `har-schema@2.0.0;har-schema-corrections@1;jsonc-parser@${PACKAGE_METADATA.jsoncParserVersion};lossless-json@${PACKAGE_METADATA.losslessJsonVersion}`,
     );
     expect(capture.artifact).toMatchObject({
       path,
@@ -154,7 +128,8 @@ cliTest(
       response: { content: { encoding: "custom-json", text: bodies[2]?.text } },
     });
     expect(capture.records[2]?.binary_fields).toEqual([]);
-    const { call } = await connectLocalToolsMcp();
+    const call = await cli.sharedMcpCall?.();
+    if (call === undefined) throw new Error("Expected a stdio MCP session");
     const imported = await call("inspect_web_network_capture", {
       capture_path: path,
       format: "har",

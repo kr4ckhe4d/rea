@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, resolve } from "node:path";
 import { verifyAndroidMethodBodies } from "./method-bodies.mjs";
 import { verifyAndroidDirectInvokes } from "./direct-invokes.mjs";
+import { verifyAndroidExternalReferences } from "./external-invokes.mjs";
+import {
+  VerifierFixture,
+  withVerifierFixture,
+} from "../../lib/verifier-fixture.mjs";
 
-/** Prove cold metadata stays unmaterialized and overload identities survive code generation. */
 export const verifyAndroidMetadata = async ({
   java,
   jar,
@@ -33,8 +35,12 @@ export const verifyAndroidMetadata = async ({
       { cause },
     );
   }
-  const classes = await mkdtemp(join(tmpdir(), "rea-android-metadata-"));
-  try {
+  const classesFixture = await VerifierFixture.open({
+    prefix: "rea-android-metadata-",
+    private: false,
+  });
+  const classes = classesFixture.path;
+  await withVerifierFixture(classesFixture, async () => {
     await execute(
       javac,
       [
@@ -47,6 +53,10 @@ export const verifyAndroidMetadata = async ({
         resolve(
           repository,
           "tests/conformance/android/ReaJadxMetadataRegression.java",
+        ),
+        resolve(
+          repository,
+          "tests/conformance/android/ReaJadxExternalReferencesRegression.java",
         ),
       ],
       { timeout: 30_000 },
@@ -62,6 +72,7 @@ export const verifyAndroidMetadata = async ({
         resolve(repository, "tests/fixtures/android/static-initializers"),
         classes,
         resolve(repository, "tests/fixtures/android/direct-invokes"),
+        resolve(repository, "tests/fixtures/android/jna-bindings"),
       ],
       { timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
     );
@@ -96,6 +107,10 @@ export const verifyAndroidMetadata = async ({
     assert.match(
       result.stdout,
       /NATIVE_DECLARATION_REGRESSION_PASS raw=true native_only=true unicode=true overloads=true duplicate_dex=true partial=true no_source=true/u,
+    );
+    assert.match(
+      result.stdout,
+      /JNA_REGISTRATION_REGRESSION_PASS branches=true helper=true parameters=true native_library=true/u,
     );
     assert.match(
       result.stdout,
@@ -165,7 +180,16 @@ export const verifyAndroidMetadata = async ({
       environment,
       execute,
     });
-  } finally {
-    await rm(classes, { recursive: true, force: true });
-  }
+    await verifyAndroidExternalReferences({
+      fixture: classesFixture,
+      java,
+      jar,
+      classes,
+      repository,
+      execute,
+      entrypoint,
+      environment,
+      jvmArguments,
+    });
+  });
 };

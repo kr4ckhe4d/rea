@@ -1,34 +1,26 @@
+import { collectEntries } from "../../tests/fixtures/artifactEntries.js";
+import {
+  artifactPreparationRecoveryCases,
+  artifactReaderLifecycleCases,
+} from "../../tests/fixtures/artifactReaderLifecycle.js";
 import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import { buffer } from "node:stream/consumers";
-import { finished } from "node:stream/promises";
-import { setImmediate } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
-import { createTestTempDirectory } from "../../tests/fixtures/temporaryDirectory.js";
-import { createDeferred } from "../../tests/fixtures/binarySession.js";
-import { awaitAcknowledgement } from "../../tests/fixtures/lifecycleAcknowledgement.js";
+
+import { closedAfterTest } from "../../tests/support/closedAfterTest.js";
+import { createTestTempFile } from "../../tests/fixtures/temporaryDirectory.js";
 import { openRegularFile } from "../filesystem/RegularFile.js";
-import { OwnedFileHandle } from "../filesystem/OwnedFileHandle.js";
 import { UImageArtifactReader } from "./UImageArtifactReader.js";
 import { buildUImage, buildMultiPayload } from "../../tests/fixtures/uimage.js";
 import {
   parseUImageHeaderFields,
   parseMultiImageTable,
+  UIMAGE_HEADER_SIZE,
+  UIMAGE_MULTI_TABLE_WINDOW,
 } from "../domain/uimageFormat.js";
 
-const fixture = async (bytes: Buffer): Promise<string> => {
-  const path = join(
-    await createTestTempDirectory("rea-uimage-boundary-"),
-    "image",
-  );
-  await writeFile(path, bytes);
-  return path;
-};
-const entries = async (reader: UImageArtifactReader) => {
-  const result = [];
-  for await (const entry of reader.entries()) result.push(entry);
-  return result;
-};
+const fixture = (bytes: Buffer): Promise<string> =>
+  createTestTempFile("rea-uimage-boundary-", "image", bytes);
 
 it.each([
   [13, "nios", 13, "lynxos"],
@@ -93,10 +85,21 @@ it("preserves cancellation during payload CRC admission", async () => {
         }
       })(),
     ).rejects.toMatchObject({ reason: "cancelled", cause: reason });
-  } finally {
-    await reader.close();
     reads.mockRestore();
-    await admitted.handle.close();
+    const recovered = await collectEntries(reader);
+    expect(recovered).toHaveLength(1);
+    expect(
+      (await buffer(await reader.open(recovered[0]!))).equals(
+        Buffer.alloc(128 * 1024, 0x61),
+      ),
+    ).toBe(true);
+  } finally {
+    try {
+      await reader.close();
+    } finally {
+      reads.mockRestore();
+      await admitted.handle.close();
+    }
   }
 });
 
@@ -110,225 +113,51 @@ it("admits a multi-image count before scanning the remaining payload", async () 
   const reader = new UImageArtifactReader(path, admitted);
   const reads = vi.spyOn(admitted.handle, "read");
   try {
-    await expect(entries(reader)).rejects.toMatchObject({
+    await expect(collectEntries(reader)).rejects.toMatchObject({
       reason: "limit",
       boundary: "capacity",
     });
-    expect(reads).toHaveBeenCalledTimes(2); // header and bounded table, no payload scan
-  } finally {
-    await reader.close();
-    reads.mockRestore();
-    await admitted.handle.close();
-  }
-});
-
-it("does not complete paused inventory after its reader closes", async () => {
-  const reader = new UImageArtifactReader(
-    await fixture(
-      buildUImage({
-        type: 4,
-        payload: buildMultiPayload([Buffer.from("a"), Buffer.from("b")]),
-      }),
-    ),
-  );
-  const iterator = reader.entries()[Symbol.asyncIterator]();
-  try {
-    expect((await iterator.next()).done).toBe(false);
-    await reader.close();
-    await expect(iterator.next()).rejects.toMatchObject({
-      reason: "unavailable",
-    });
-  } finally {
-    await reader.close();
-  }
-});
-
-it.each(["cancel", "close"] as const)(
-  "retires fully buffered, unconsumed member bytes on %s",
-  async (action) => {
-    const reader = new UImageArtifactReader(await fixture(buildUImage()));
-    const controller = new AbortController();
-    const reason = new Error("cancel buffered member");
-    try {
-      const [entry] = await entries(reader);
-      const stream = await reader.open(entry!, controller.signal);
-      await finished(stream, { readable: false, cleanup: true });
-      await setImmediate();
-      expect(stream.readableLength).toBeGreaterThan(0);
-      if (action === "cancel") controller.abort(reason);
-      else await reader.close();
-      await expect(buffer(stream)).rejects.toMatchObject(
-        action === "cancel"
-          ? { reason: "cancelled", cause: reason }
-          : { reason: "unavailable" },
-      );
-      expect(stream.destroyed).toBe(true);
-    } finally {
-      await reader.close();
+    expect(reads.mock.calls.length).toBeGreaterThan(0);
+    for (const call of reads.mock.calls) {
+      const [, , length, position] = call as unknown as [
+        Buffer,
+        number,
+        number,
+        number,
+      ];
+      expect(Number.isSafeInteger(position)).toBe(true);
+      expect(Number.isSafeInteger(length)).toBe(true);
+      expect(position).toBeGreaterThanOrEqual(0);
+      expect(length).toBeGreaterThanOrEqual(0);
+      if (length > 0)
+        expect(position + length).toBeLessThanOrEqual(
+          UIMAGE_HEADER_SIZE + UIMAGE_MULTI_TABLE_WINDOW,
+        );
     }
-  },
-);
-
-it("joins a member's outstanding positional read before descriptor closure", async () => {
-  const path = await fixture(buildUImage());
-  const admitted = await openRegularFile(path, { symlinks: "reject" });
-  const reader = new UImageArtifactReader(path, admitted);
-  const reached = createDeferred<void>(),
-    release = createDeferred<void>();
-  const nativeRead = admitted.handle.read.bind(admitted.handle);
-  const reads = vi.spyOn(admitted.handle, "read");
-  let outcome: Promise<unknown> | undefined;
-  let closing: Promise<void> | undefined;
-  try {
-    const [entry] = await entries(reader);
-    reads.mockImplementation((async (...args: unknown[]) => {
-      reached.resolve();
-      await release.promise;
-      return Reflect.apply(nativeRead, admitted.handle, args);
-    }) as typeof admitted.handle.read);
-    const stream = await reader.open(entry!);
-    outcome = buffer(stream).then(
-      () => ({ ok: true }),
-      (cause: unknown) => ({ ok: false, cause }),
+    const results = await Promise.all(
+      reads.mock.results.map(
+        ({ value }) => value as Promise<{ bytesRead: number }>,
+      ),
     );
-    await awaitAcknowledgement(
-      reached.promise,
-      outcome,
-      "member positional read",
-    );
-    let closed = false;
-    closing = reader.close().then(() => {
-      closed = true;
-    });
-    await setImmediate();
-    expect(closed).toBe(false);
-    release.resolve();
-    await closing;
-    expect(stream.closed).toBe(true);
+    expect(
+      results.reduce((sum, result) => sum + result.bytesRead, 0),
+    ).toBeLessThanOrEqual(UIMAGE_HEADER_SIZE + UIMAGE_MULTI_TABLE_WINDOW);
   } finally {
-    release.resolve();
-    await outcome;
-    await closing;
-    await reader.close();
-    reads.mockRestore();
-    await admitted.handle.close();
-  }
-});
-
-it("retains failed descriptor cleanup for retry", async () => {
-  const reader = new UImageArtifactReader(await fixture(buildUImage()));
-  const [entry] = await entries(reader);
-  const stream = await reader.open(entry!);
-  const failure = new Error("uImage close denied");
-  const close = vi
-    .spyOn(OwnedFileHandle.prototype, "close")
-    .mockRejectedValueOnce(failure);
-  try {
-    await expect(reader.close()).rejects.toBe(failure);
-    await expect(reader.open(entry!)).rejects.toMatchObject({
-      reason: "unavailable",
-    });
-    expect(stream.closed).toBe(true);
-    await reader.close();
-    expect(close).toHaveBeenCalledTimes(2);
-  } finally {
-    close.mockRestore();
-    await reader.close();
-  }
-});
-
-it.each(["cancel", "cancel-with-validation-error", "close"] as const)(
-  "joins final freshness validation during %s",
-  async (action) => {
-    const path = await fixture(buildUImage());
-    const admitted = await openRegularFile(path, { symlinks: "reject" });
-    const reader = new UImageArtifactReader(path, admitted);
-    const reached = createDeferred<void>(),
-      release = createDeferred<void>();
-    const nativeStat = admitted.handle.stat.bind(admitted.handle);
-    const nativeRead = admitted.handle.read.bind(admitted.handle);
-    const reads = vi.spyOn(admitted.handle, "read");
-    const stats = vi.spyOn(admitted.handle, "stat");
-    const controller = new AbortController(),
-      reason = new Error("cancel final validation");
-    const validationFailure = new Error("final descriptor stat failed");
-    let outcome: Promise<unknown> | undefined;
-    let closing: Promise<void> | undefined;
     try {
-      const [entry] = await entries(reader);
-      const memberEnd = BigInt(entry!.byteOffset! + entry!.declaredSize!);
-      let memberReadComplete = false;
-      reads.mockImplementation((async (...args: unknown[]) => {
-        const result = (await Reflect.apply(
-          nativeRead,
-          admitted.handle,
-          args,
-        )) as {
-          bytesRead: number;
-          buffer: Buffer;
-        };
-        if (typeof args[3] === "bigint")
-          memberReadComplete = args[3] + BigInt(result.bytesRead) === memberEnd;
-        return result;
-      }) as typeof admitted.handle.read);
-      stats.mockImplementation((async (...args: unknown[]) => {
-        const result = await Reflect.apply(nativeStat, admitted.handle, args);
-        if (memberReadComplete) {
-          memberReadComplete = false;
-          reached.resolve();
-          await release.promise;
-          if (action === "cancel-with-validation-error")
-            throw validationFailure;
-        }
-        return result;
-      }) as typeof admitted.handle.stat);
-      const stream = await reader.open(entry!, controller.signal);
-      outcome = buffer(stream).then(
-        () => ({ ok: true }) as const,
-        (cause: unknown) => ({ ok: false, cause }) as const,
-      );
-      await awaitAcknowledgement(
-        reached.promise,
-        outcome,
-        "post-read freshness validation",
-      );
-      let closed = false;
-      if (action !== "close") controller.abort(reason);
-      else
-        closing = reader.close().then(() => {
-          closed = true;
-        });
-      await setImmediate();
-      expect(closed).toBe(false);
-      release.resolve();
-      expect(await outcome).toMatchObject({
-        ok: false,
-        cause:
-          action === "cancel-with-validation-error"
-            ? validationFailure
-            : action === "cancel"
-              ? { reason: "cancelled", cause: reason }
-              : { reason: "unavailable" },
-      });
-      await closing;
-    } finally {
-      release.resolve();
-      await outcome;
-      await closing;
       await reader.close();
-      stats.mockRestore();
+    } finally {
       reads.mockRestore();
       await admitted.handle.close();
     }
-  },
-);
+  }
+});
 
 it("rejects a source changed after its header and CRC were prepared", async () => {
   const bytes = buildUImage();
   const path = await fixture(bytes),
     reader = new UImageArtifactReader(path);
   try {
-    const [entry] = await entries(reader);
+    const [entry] = await collectEntries(reader);
     await writeFile(path, Buffer.concat([bytes, Buffer.from([0])]));
     await expect(reader.open(entry!)).rejects.toMatchObject({
       reason: "integrity",
@@ -338,26 +167,101 @@ it("rejects a source changed after its header and CRC were prepared", async () =
   }
 });
 
+it("verifies CRC through short positional reads into reused storage", async () => {
+  const payload = Buffer.alloc(640 * 1024 + 3, 0x61);
+  payload.set([0x62, 0x63, 0x64], payload.length - 3);
+  const path = await fixture(buildUImage({ payload }));
+  const admitted = await openRegularFile(path, { symlinks: "reject" });
+  const reader = new UImageArtifactReader(path, admitted);
+  const nativeRead = admitted.handle.read.bind(admitted.handle);
+  const storage = new Set<ArrayBufferLike>();
+  const reads = vi.spyOn(admitted.handle, "read").mockImplementation((async (
+    bytes: Buffer,
+    offset: number,
+    length: number,
+    position: number,
+  ) => {
+    if (position >= UIMAGE_HEADER_SIZE) storage.add(bytes.buffer);
+    return nativeRead(
+      bytes,
+      offset,
+      position === UIMAGE_HEADER_SIZE ? Math.min(length, 17) : length,
+      position,
+    );
+  }) as typeof admitted.handle.read);
+  try {
+    expect(await collectEntries(reader)).toHaveLength(1);
+    expect(reader.formatMetadata()?.crc_verified).toBe(true);
+    expect(storage.size).toBe(1);
+    expect(reads.mock.calls.length).toBeGreaterThan(3);
+  } finally {
+    reads.mockRestore();
+    try {
+      await reader.close();
+    } finally {
+      await admitted.handle.close();
+    }
+  }
+});
+
 it("checks a multi-chunk stored payload incrementally and preserves read cancellation", async () => {
   const bytes = buildUImage({ payload: Buffer.alloc(2 * 1024 * 1024, 0x61) });
   const path = await fixture(bytes);
-  const reader = new UImageArtifactReader(path);
-  try {
-    const [entry] = await entries(reader);
-    const controller = new AbortController(),
-      reason = new Error("cancel member bytes");
-    const stream = await reader.open(entry!, controller.signal);
-    const iterator = stream[Symbol.asyncIterator]();
-    await iterator.next();
-    controller.abort(reason);
-    await expect(iterator.next()).rejects.toMatchObject({
-      reason: "cancelled",
-      cause: reason,
-    });
-    expect(
-      (await buffer(await reader.open(entry!))).equals(bytes.subarray(64)),
-    ).toBe(true);
-  } finally {
-    await reader.close();
-  }
+  const reader = closedAfterTest(new UImageArtifactReader(path));
+  const [entry] = await collectEntries(reader);
+  const controller = new AbortController(),
+    reason = new Error("cancel member bytes");
+  const stream = await reader.open(entry!, controller.signal);
+  const iterator = stream[Symbol.asyncIterator]();
+  await iterator.next();
+  controller.abort(reason);
+  await expect(iterator.next()).rejects.toMatchObject({
+    reason: "cancelled",
+    cause: reason,
+  });
+  expect(
+    (await buffer(await reader.open(entry!))).equals(bytes.subarray(64)),
+  ).toBe(true);
+});
+
+artifactReaderLifecycleCases({
+  image: () =>
+    buildUImage({
+      type: 4,
+      payload: buildMultiPayload([Buffer.from("a"), Buffer.from("b")]),
+    }),
+  createReader: (path, admitted) => new UImageArtifactReader(path, admitted),
+});
+
+it("reports impossible over-cap component extents as malformed", async () => {
+  const payload = Buffer.alloc(UIMAGE_MULTI_TABLE_WINDOW);
+  for (let offset = 0; offset < payload.length; offset += 4)
+    payload.writeUInt32BE(1, offset);
+  const reader = closedAfterTest(
+    new UImageArtifactReader(await fixture(buildUImage({ type: 4, payload }))),
+  );
+  await expect(collectEntries(reader)).rejects.toMatchObject({
+    reason: "malformed",
+  });
+});
+
+it("reports a uImage header cut short after its magic as truncated", async () => {
+  const reader = closedAfterTest(
+    new UImageArtifactReader(await fixture(buildUImage().subarray(0, 12))),
+  );
+  await expect(collectEntries(reader)).rejects.toMatchObject({
+    reason: "truncated",
+    parseFailure: {
+      kind: "truncated",
+      format: "uimage",
+      offset: 0,
+      field: "header",
+      extent: { availableBytes: 12, requiredBytes: UIMAGE_HEADER_SIZE },
+    },
+  });
+});
+
+artifactPreparationRecoveryCases({
+  image: () => buildUImage({ payload: Buffer.from("payload") }),
+  createReader: (path, admitted) => new UImageArtifactReader(path, admitted),
 });

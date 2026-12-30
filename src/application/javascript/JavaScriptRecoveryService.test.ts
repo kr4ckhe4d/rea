@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { AnalysisCapabilityUnavailableError } from "../../domain/analysisErrorCore.js";
 import { err, ok } from "../../domain/result.js";
+import { parseEvidence } from "../../domain/evidence.js";
 import type { JavaScriptRecoveryResult } from "../../domain/javascript/javascriptRecovery.js";
-import { createAnalysisExecution } from "../AnalysisProvider.js";
+import { createAnalysisExecution } from "../../ports/AnalysisProvider.js";
 import { JavaScriptRecoveryService } from "./JavaScriptRecoveryService.js";
 
 const artifact = { path: "/tmp/bundle.js", sha256: "a".repeat(64), bytes: 20 };
@@ -86,9 +87,13 @@ describe("JavaScript recovery workflow", () => {
     if (result.ok) throw new Error("expected invalid port output");
     expect(result.error._tag).toBe("AnalysisOutputError");
   });
-  it.each(["path", "output_directory"])(
+  it.each([
+    ["path", "relative.js", ["path"]],
+    ["output_directory", "relative.js", ["output_directory"]],
+    ["additional_paths", ["relative-chunk.js"], ["additional_paths", 0]],
+  ])(
     "rejects relative %s before acquiring the recovery engine",
-    async (field) => {
+    async (field, value, path) => {
       let invoked = false;
       const service = new JavaScriptRecoveryService({
         recover: async () => {
@@ -104,13 +109,13 @@ describe("JavaScript recovery workflow", () => {
       });
       const result = await service.recover({
         ...input,
-        [field]: "relative.js",
+        [field]: value,
       });
       expect(invoked).toBe(false);
       if (result.ok) throw new Error("expected invalid path");
       expect(result.error._tag).toBe("AnalysisInputError");
       expect(result.error).toMatchObject({
-        issues: [{ path: [field], reason: "invalid_format" }],
+        issues: [{ path, reason: "invalid_format" }],
       });
     },
   );
@@ -131,30 +136,6 @@ describe("JavaScript recovery workflow", () => {
       expect(cancelled.error._tag).toBe("AnalysisCancelledError");
       expect(cancelled.error.cause).toBe(reason);
     }
-  });
-  it("rejects relative additional_paths before acquiring the port", async () => {
-    let invoked = false;
-    const service = new JavaScriptRecoveryService({
-      recover: async () => {
-        invoked = true;
-        return err(
-          new AnalysisCapabilityUnavailableError(
-            "fixture",
-            "recover_javascript_sources",
-            "engine missing",
-          ),
-        );
-      },
-    });
-    const result = await service.recover({
-      ...input,
-      additional_paths: ["relative-chunk.js"],
-    });
-    expect(invoked).toBe(false);
-    if (result.ok) throw new Error("expected invalid path");
-    expect(result.error).toMatchObject({
-      issues: [{ path: ["additional_paths"], reason: "invalid_format" }],
-    });
   });
 });
 
@@ -179,7 +160,16 @@ it("returns cancellation with the validated Evidence when the caller aborts afte
   if (result.ok) throw new Error("expected cancellation");
   expect(result.error._tag).toBe("AnalysisCancelledError");
   expect(result.error.cause).toBe(reason);
-  expect(result.error.partialObservation).toMatchObject({
+  expect(parseEvidence(result.error.partialObservation)).toMatchObject({
     operation: "recover_javascript_sources",
+    provider: providerIdentity,
+    parameters: input,
+    subject: {
+      local_path: artifact.path,
+      identity: { sha256: artifact.sha256, format: "javascript" },
+    },
+    confidence: "derived",
+    authority: "shipped-artifact",
+    normalized_result: recoveryResult(),
   });
 });

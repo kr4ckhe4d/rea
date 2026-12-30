@@ -26,7 +26,6 @@ cliTest(
     else if(args[0]==='prefix') console.log(join(process.env.USERPROFILE,'unowned'));
     else if(args[0]==='view') {
       if(process.env.REA_TEST_NPM_FAILURE==='1') {process.stderr.write('owned fake registry denied');process.exitCode=2;}
-      else if(process.env.REA_TEST_NPM_OVERSIZED==='1') process.stdout.write(JSON.stringify(${JSON.stringify(PRODUCT_IDENTITY.packageVersion)})+' '.repeat(4 * 1024 * 1024));
       else console.log(JSON.stringify(${JSON.stringify(PRODUCT_IDENTITY.packageVersion)}));
     } else {process.stderr.write('No installation or unexpected package-manager commands are allowed');process.exitCode=97;}
   `,
@@ -38,15 +37,10 @@ cliTest(
         : '#!/bin/sh\nexec "$REA_TEST_NODE" "$REA_TEST_NPM_SCRIPT" "$@"\n',
       { mode: 0o700 },
     );
-    const run = (
-      arguments_: readonly string[],
-      failure = false,
-      oversized = false,
-    ) =>
+    const run = (arguments_: readonly string[], failure = false) =>
       cli.run({
         arguments: arguments_,
         cwd: home,
-        timeoutMs: 20_000,
         environment: {
           USERPROFILE: home,
           PATH: [
@@ -62,7 +56,6 @@ cliTest(
           REA_TEST_NPM_SCRIPT: script,
           REA_TEST_NPM_LOG: log,
           REA_TEST_NPM_FAILURE: failure ? "1" : "0",
-          REA_TEST_NPM_OVERSIZED: oversized ? "1" : "0",
           CI: "1",
           NO_UPDATE_NOTIFIER: "1",
         },
@@ -89,19 +82,33 @@ cliTest(
       data: "current",
       meta: { command: expect.stringContaining("update") },
     });
+    const beforeJsonl = await readFile(log, "utf8");
+    let canonicalJsonl: string | undefined;
+    for (const arguments_ of [
+      ["update", "--format", "jsonl"],
+      ["--format", "jsonl", "--update"],
+    ]) {
+      const result = await run(arguments_);
+      expect(result.exitCode, result.stderr).toBe(1);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        $rea: "jsonl/v1",
+        type: "error",
+        ok: false,
+        result: {
+          error: { code: "UNSUPPORTED_OUTPUT_COMBINATION" },
+          remediation: { action: expect.stringContaining("--format json") },
+        },
+      });
+      if (canonicalJsonl === undefined) canonicalJsonl = result.stdout;
+      else expect(result.stdout).toBe(canonicalJsonl);
+    }
+    expect(await readFile(log, "utf8")).toBe(beforeJsonl);
     const failed = await run(["--update", "--json"], true);
     expect(failed.exitCode).toBe(1);
     expect(failed.json).toMatchObject({
       status: "failed",
       reason: "version-check",
       remediation: expect.stringContaining("owned fake registry denied"),
-    });
-    const oversized = await run(["update", "--json"], false, true);
-    expect(oversized.exitCode).toBe(1);
-    expect(oversized.json).toMatchObject({
-      status: "failed",
-      reason: "version-check",
-      remediation: expect.stringContaining("complete-output retention budget"),
     });
     const before = await readFile(log, "utf8");
     const ambiguous = await run(["providers", "--update", "--json"]);

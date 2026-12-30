@@ -4,10 +4,11 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
+import { selectedEvmProducerLimits } from "../../../src/domain/evm/evmInterface.js";
 import { solidityMetadataSchema } from "../../../src/domain/evm/solidityMetadata.js";
+import { evmWorkerRequestSchema } from "../../../src/evm/EvmInterfaceWorkerContract.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 
-/** Real compiled worker and unchanged WASM engine; no Linux provider-admission claim. */
 it.each([
   ["compiler", "00a164736f6c634300081e000a", "decoded"],
   ["integer", "00a1011bffffffffffffffff000b", "decoded"],
@@ -42,12 +43,16 @@ it.each([
     await writeFile(snapshot, hex);
     await writeFile(
       request,
-      JSON.stringify({
-        snapshot_path: snapshot,
-        reply_path: reply,
-        failure_marker_path: join(directory, "resource.failure"),
-        encoding: "hex",
-      }),
+      JSON.stringify(
+        evmWorkerRequestSchema.parse({
+          snapshot_path: snapshot,
+          reply_path: reply,
+          failure_marker_path: join(directory, "resource.failure"),
+          file_size_bytes: selectedEvmProducerLimits(undefined).file_bytes,
+          producer_limits: selectedEvmProducerLimits(undefined),
+          encoding: "hex",
+        }),
+      ),
     );
     await promisify(execFile)(
       process.execPath,
@@ -94,7 +99,17 @@ it.each([
     if (kind.startsWith("duplicate nested")) {
       expect(metadata.entries).toEqual([]);
       expect(metadata.compiler_version).toBeNull();
-      expect(metadata.diagnostic).toContain("repeat map key");
+      expect(metadata.diagnostic).toBe("repeated_map_key");
+      expect(metadata.admission).toMatchObject({ code: "repeated_map_key" });
+      if (kind === "duplicate nested text keys")
+        expect(metadata.admission?.detail).toEqual({
+          key: JSON.stringify({ kind: "text", value: "a" }),
+        });
+      else
+        expect(
+          metadata.admission?.detail?.key ??
+            metadata.admission?.detail?.key_length,
+        ).toBeDefined();
       expect(metadata.bytecode_offset).toBe(1);
       expect(metadata.cbor_bytes).toBe(19);
     }

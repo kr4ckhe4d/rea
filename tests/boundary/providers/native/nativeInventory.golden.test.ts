@@ -1,5 +1,8 @@
-import { inspectSignatureSchema } from "../../../../src/domain/native/nativeInspection.js";
-import { realpath, writeFile } from "node:fs/promises";
+import {
+  inspectMachoSchema,
+  inspectSignatureSchema,
+} from "../../../../src/domain/native/nativeInspection.js";
+import { readFile, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import {
@@ -8,14 +11,14 @@ import {
   machoImage,
 } from "../../../../src/artifacts/apple/MachoImage.fixture.js";
 import { err, ok } from "../../../../src/domain/result.js";
+import { parseExecutableHeader } from "../../../../src/domain/binaryTarget.js";
 import {
   NativeCommandFailure,
   type NativeCommandCapture,
   type NativeCommandOptions,
   type NativeCommandRunner,
-} from "../../../../src/native/CommandRunner.js";
+} from "../../../../src/providers/NativeCommandRunner.js";
 import { NativeMacOSProvider } from "../../../../src/native/NativeMacOSProvider.js";
-import { parseOtoolLoadCommands } from "../../../../src/native/parsers/otool.js";
 import {
   parseDyldExports,
   parseDyldImports,
@@ -23,14 +26,70 @@ import {
 import {
   NativeFixtureRunner as FixtureRunner,
   nativeFixture as fixture,
-  nativeMachoTarget as machoTarget,
   nativeMachoTargetForFile,
-  withOtoolMachHeader,
 } from "../../../fixtures/nativeCommands.js";
 import { createTestTempDirectory } from "../../../fixtures/temporaryDirectory.js";
 
-const signatureTarget = async (
-  signedArchitecture: "arm64" | "arm64e" = "arm64",
+const CPU_TYPE_ARM = 12;
+
+const chainedImportPayload = (names: readonly string[]): Buffer => {
+  const pool = Buffer.from(`\0${names.join("\0")}\0`);
+  const imports = Buffer.alloc(names.length * 4);
+  let nameOffset = 1;
+  names.forEach((name, index) => {
+    imports.writeUInt32LE((nameOffset << 9) >>> 0, index * 4);
+    nameOffset += Buffer.byteLength(name) + 1;
+  });
+  const starts = Buffer.alloc(4);
+  const header = Buffer.alloc(28);
+  header.writeUInt32LE(28, 4);
+  header.writeUInt32LE(28 + starts.length, 8);
+  header.writeUInt32LE(28 + starts.length + imports.length, 12);
+  header.writeUInt32LE(names.length, 16);
+  header.writeUInt32LE(1, 20);
+  return Buffer.concat([header, starts, imports, pool]);
+};
+
+const inventoryTarget = async (chained = false, payload?: Buffer) => {
+  const path = join(
+    await createTestTempDirectory("rea-native-inventory-"),
+    "fixture",
+  );
+  const segment = Buffer.alloc(72);
+  segment.writeUInt32LE(0x19, 0);
+  segment.writeUInt32LE(segment.length, 4);
+  segment.write("__TEXT", 8);
+  segment.writeBigUInt64LE(0x100000000n, 24);
+  segment.writeBigUInt64LE(0x4000n, 32);
+  segment.writeBigUInt64LE(0x4000n, 48);
+  segment.writeUInt32LE(7, 56);
+  segment.writeUInt32LE(5, 60);
+  const payloadOffset = 0x2000;
+  const fixups = Buffer.alloc(16);
+  fixups.writeUInt32LE(0x80000034, 0);
+  fixups.writeUInt32LE(16, 4);
+  if (payload !== undefined) {
+    fixups.writeUInt32LE(payloadOffset, 8);
+    fixups.writeUInt32LE(payload.length, 12);
+  }
+  const image = machoImage({
+    cpu: CPU.arm64,
+    commands: chained ? [segment, fixups] : [segment],
+  });
+  const file = Buffer.concat([image, Buffer.alloc(0x4000 - image.byteLength)]);
+  payload?.copy(file, payloadOffset);
+  await writeFile(path, file);
+  return nativeMachoTargetForFile(path);
+};
+
+const thinLipo =
+  "input file fixture is not a fat file\nNon-fat file: fixture is architecture: arm64\n";
+const inventoryRunner = (outputs: Readonly<Record<string, string>> = {}) =>
+  new FixtureRunner({ lipo: thinLipo, ...outputs });
+
+const universalTarget = async (
+  cpus: readonly { readonly type: number; readonly subtype: number }[],
+  host: "arm64" | "x64" = "arm64",
 ) => {
   const path = join(
     await createTestTempDirectory("rea-native-inventory-"),
@@ -39,14 +98,81 @@ const signatureTarget = async (
   await writeFile(
     path,
     fatImage(
-      [CPU.x86_64, CPU[signedArchitecture]].map((cpu) => ({
+      cpus.map((cpu) => ({
         cpu,
-        bytes: machoImage({ cpu }),
+        bytes: machoImage({ cpu, wide: cpu.type !== CPU_TYPE_ARM }),
       })),
     ),
   );
-  return nativeMachoTargetForFile(path);
+  const header = parseExecutableHeader(await readFile(path), host);
+  if (!header.ok || header.value.format !== "mach-o-universal")
+    throw new Error("expected a universal Mach-O fixture");
+  return { ...(await nativeMachoTargetForFile(path)), ...header.value };
 };
+const signatureTarget = (architecture: "arm64" | "arm64e" = "arm64") =>
+  universalTarget([CPU.x86_64, CPU[architecture]]);
+
+type InventoryTarget = Parameters<NativeMacOSProvider["createClient"]>[0];
+const execute = (
+  operation: "inspect_signature" | "inspect_macho",
+  runner: NativeCommandRunner,
+  target: InventoryTarget,
+) =>
+  new NativeMacOSProvider({}, runner, "darwin")
+    .createClient(target)
+    .execute(operation, {});
+const inspected = async (...request: Parameters<typeof execute>) => {
+  const execution = await execute(...request);
+  if (!execution.ok) throw execution.error;
+  return execution.value.result;
+};
+const recording = (runner: NativeCommandRunner) => {
+  const calls: (readonly string[])[] = [];
+  return {
+    calls,
+    runner: {
+      run(tool, args, options) {
+        calls.push(args);
+        return runner.run(tool, args, options);
+      },
+    } satisfies NativeCommandRunner,
+  };
+};
+const codesignFixtures = async (format?: string) => {
+  const signed = await fixture("codesign.txt");
+  return {
+    signed:
+      format === undefined
+        ? signed
+        : signed.replace(/^Format=.*$/mu, `Format=Mach-O ${format}`),
+    unsigned: await fixture("dyld-inventory/codesign-unsigned.txt"),
+    entitlements: await fixture("entitlements.xml"),
+  };
+};
+const appleToolOutputs = async (extra: Readonly<Record<string, string>>) => {
+  const outputs: Record<string, string> = {};
+  for (const tool of ["lipo", "nm", "dwarfdump", "vtool"])
+    outputs[tool] = await fixture(`dyld-inventory/${tool}.txt`);
+  return inventoryRunner({ ...outputs, ...extra });
+};
+const importRow = (row: object) => ({
+  name: null,
+  raw_name: null,
+  name_status: "exact",
+  addend: null,
+  address: null,
+  weak: null,
+  reexport: null,
+  source: null,
+  ...row,
+});
+const exportRow = (row: object) => ({
+  address: null,
+  weak: null,
+  reexport: false,
+  source: null,
+  ...row,
+});
 
 it("distinguishes a codesign execution failure from an observed unsigned artifact", async () => {
   for (const kind of ["missing", "unsigned"] as const) {
@@ -113,11 +239,14 @@ it("reports unsigned slices when a universal Mach-O has mixed signatures", async
       identifier: "com.example.fixture",
       designated_requirement: null,
       entitlements: { "com.apple.security.app-sandbox": true },
+      slices: {
+        described: signedArchitecture,
+        architectures: expect.arrayContaining([signedArchitecture, "x86_64"]),
+        unmapped: false,
+        checked: expect.arrayContaining([signedArchitecture, "x86_64"]),
+        unsigned: ["x86_64"],
+      },
       limitations: expect.arrayContaining([
-        expect.stringContaining(
-          "signature identity, hashes, designated requirement",
-        ),
-        "Unsigned Mach-O slices: x86_64.",
         "The designated requirement for the requested architecture is unavailable because codesign reported it unsigned.",
       ]),
       provenance: expect.arrayContaining([
@@ -140,6 +269,223 @@ it("reports unsigned slices when a universal Mach-O has mixed signatures", async
     });
   }
 });
+
+it("uses the admitted universal target when codesign describes only its selected slice", async () => {
+  const inspection = await inspected(
+    "inspect_signature",
+    signatureRunner({
+      ...(await codesignFixtures("thin (arm64)")),
+      unsignedHeader: true,
+    }),
+    await signatureTarget(),
+  );
+  expect(inspection).toMatchObject({
+    signed: true,
+    format: "Mach-O thin (arm64)",
+    slices: {
+      described: "arm64",
+      architectures: ["x86_64", "arm64"],
+      unmapped: false,
+      checked: ["x86_64", "arm64"],
+      unsigned: ["x86_64"],
+    },
+    provenance: expect.arrayContaining([
+      expect.objectContaining({
+        command: expect.arrayContaining(["-a", "x86_64"]),
+        exit: { code: 1, signal: null },
+      }),
+    ]),
+  });
+});
+
+it("retains distinct same-family FAT slices for signature coverage", async () => {
+  const target = await universalTarget([CPU.arm64, CPU.arm64e]);
+  const replay = signatureRunner({
+    ...(await codesignFixtures("thin (arm64)")),
+    unsignedHeader: true,
+  });
+  const runner: NativeCommandRunner = {
+    async run(tool, args, options) {
+      const result = await replay.run(
+        tool,
+        args.map((value) => (value === "arm64e" ? "x86_64" : value)),
+        options,
+      );
+      return result.ok ? ok({ ...result.value, arguments: [...args] }) : result;
+    },
+  };
+  const inspection = await inspected("inspect_signature", runner, target);
+  expect(inspection).toMatchObject({
+    slices: {
+      described: "arm64",
+      architectures: ["arm64", "arm64e"],
+      unmapped: false,
+      checked: ["arm64", "arm64e"],
+      unsigned: ["arm64e"],
+    },
+    provenance: expect.arrayContaining([
+      expect.objectContaining({
+        command: expect.arrayContaining(["-a", "arm64e"]),
+        exit: { code: 1, signal: null },
+      }),
+    ]),
+  });
+});
+
+const inspectFatSignature = async (
+  cpus: readonly { readonly type: number; readonly subtype: number }[],
+  unsignedSelector: string,
+) => {
+  const target = await universalTarget(cpus);
+  const { calls, runner } = recording(
+    signatureRunner({
+      ...(await codesignFixtures()),
+      unsignedHeader: true,
+      unsignedSelector,
+    }),
+  );
+  const signature = inspectSignatureSchema.parse(
+    await inspected("inspect_signature", runner, target),
+  );
+  const selectors = calls.map((args) => args[args.indexOf("-a") + 1]);
+  return { selectors, signature };
+};
+
+it.each([
+  ["arm64e.x1", CPU.arm64eX1, "16777228,12"],
+  ["arm64v8", { type: CPU.arm64.type, subtype: 1 }, "16777228,1"],
+  ["x86_64h", { type: CPU.x86_64.type, subtype: 8 }, "16777223,8"],
+  ["x86_64h", { type: CPU.x86_64.type, subtype: 0x80000008 }, "16777223,8"],
+  ["armv7", { type: CPU_TYPE_ARM, subtype: 9 }, "12,9"],
+] as const)(
+  "reads the signing state of an %s slice through its CPU type and subtype",
+  async (name, cpu, selector) => {
+    const { selectors, signature } = await inspectFatSignature(
+      [CPU.arm64, cpu],
+      selector,
+    );
+    expect(signature.slices).toEqual({
+      described: "arm64",
+      architectures: ["arm64", name],
+      unmapped: false,
+      checked: ["arm64", name],
+      unsigned: [name],
+    });
+    expect(selectors).toEqual(["arm64", "arm64", "arm64", "arm64", selector]);
+  },
+);
+
+it("describes a selected arm64e.x1 slice when the file has no arm64e slice", async () => {
+  const { selectors, signature } = await inspectFatSignature(
+    [CPU.x86_64, CPU.arm64eX1],
+    "x86_64",
+  );
+  expect(signature).toMatchObject({
+    signed: true,
+    slices: {
+      described: "arm64e.x1",
+      architectures: ["x86_64", "arm64e.x1"],
+      unmapped: false,
+      checked: ["x86_64", "arm64e.x1"],
+      unsigned: ["x86_64"],
+    },
+    limitations: expect.arrayContaining([
+      expect.stringContaining("requested arm64e.x1 architecture"),
+    ]),
+  });
+  expect(selectors).toEqual([
+    "16777228,12",
+    "16777228,12",
+    "16777228,12",
+    "x86_64",
+    "16777228,12",
+  ]);
+});
+
+it.each([42, 0xc1000002, 0xc000000c])(
+  "reports unknown signature coverage for unmapped FAT subtype %i",
+  async (subtype) => {
+    const unknown = { type: CPU.arm64.type, subtype };
+    const target = await universalTarget([CPU.arm64, unknown]);
+    const inspection = await inspected(
+      "inspect_signature",
+      signatureRunner(await codesignFixtures()),
+      target,
+    );
+    expect(inspection).toMatchObject({
+      slices: {
+        described: "arm64",
+        architectures: ["arm64"],
+        unmapped: true,
+        checked: [],
+        unsigned: [],
+      },
+    });
+  },
+);
+
+const ARM64E_V0 = { type: CPU.arm64.type, subtype: 0x80000002 } as const;
+const ARM64E_V1 = { type: CPU.arm64.type, subtype: 0x81000002 } as const;
+
+it.each([
+  ["arm64e.v1 beside x86_64", [ARM64E_V1, CPU.x86_64], false],
+  ["arm64e.v1 before arm64e", [ARM64E_V1, ARM64E_V0], true],
+  ["arm64e before arm64e.v1", [ARM64E_V0, ARM64E_V1], true],
+] as const)(
+  "inspects the selected %s slice through codesign's arm64e selector",
+  async (_label, cpus, laterSliceShadowed) => {
+    const target = await universalTarget(cpus);
+    expect(target.universalSlice.offset).toBe(
+      target.universalSlices[0]?.offset,
+    );
+    const replay = signatureRunner({
+      ...(await codesignFixtures()),
+      unsignedHeader: true,
+    });
+    const { calls, runner } = recording(replay);
+    const inspection = await inspected("inspect_signature", runner, target);
+    expect(calls[0]).toEqual(expect.arrayContaining(["-a", "arm64e"]));
+    expect(inspectSignatureSchema.parse(inspection).slices.unmapped).toBe(
+      laterSliceShadowed,
+    );
+  },
+);
+
+it("keeps an arm64e.v1 slice unknown behind an unmapped arm64e variant", async () => {
+  const variant = { type: CPU.arm64.type, subtype: 0xc1000002 };
+  const target = await universalTarget([variant, ARM64E_V1, CPU.x86_64], "x64");
+  expect(target.universalSlice.offset).toBe(target.universalSlices[2]?.offset);
+  const replay = signatureRunner({
+    ...(await codesignFixtures()),
+    unsignedHeader: true,
+  });
+  const { calls, runner } = recording(replay);
+  const inspection = await inspected("inspect_signature", runner, target);
+  expect(calls.filter((args) => args.includes("arm64e"))).toEqual([]);
+  expect(inspectSignatureSchema.parse(inspection).slices.unmapped).toBe(true);
+});
+
+it.each(["x64", "arm64"] as const)(
+  "inspects an x86_64 LIB64 slice when %s is selected",
+  async (host) => {
+    const lib64 = { type: CPU.x86_64.type, subtype: 0x80000003 };
+    const target = await universalTarget([lib64, CPU.arm64], host);
+    const replay = signatureRunner({
+      ...(await codesignFixtures()),
+      unsignedHeader: true,
+    });
+    const { calls, runner } = recording(replay);
+    const inspection = await inspected("inspect_signature", runner, target);
+    expect(calls.some((args) => args.includes("x86_64"))).toBe(true);
+    expect(inspection).toMatchObject({
+      slices: { unsigned: ["x86_64"] },
+    });
+    if (host === "x64")
+      expect(calls.slice(0, 3).every((args) => args.includes("x86_64"))).toBe(
+        true,
+      );
+  },
+);
 
 it("rejects nonzero supplemental codesign output that is not an unsigned observation", async () => {
   const signed = await fixture("codesign.txt");
@@ -227,10 +573,11 @@ it.each([
       identifier: "com.example.fixture",
       entitlements: { "com.apple.security.app-sandbox": true },
       designated_requirement: null,
-      limitations: expect.arrayContaining([
-        expect.stringContaining("Partial signature coverage"),
-        expect.stringContaining("did not complete"),
-      ]),
+      slices: {
+        architectures: ["x86_64", "arm64"],
+        checked: kind === "later slice diagnostic" ? ["x86_64"] : [],
+        unsigned: kind === "later slice diagnostic" ? ["x86_64"] : [],
+      },
     });
     expect(partial.provenance).toHaveLength(
       kind === "later slice diagnostic" ? 5 : 4,
@@ -241,7 +588,6 @@ it.each([
     if (kind === "later slice diagnostic") {
       expect(partial.limitations).toEqual(
         expect.arrayContaining([
-          "Unsigned Mach-O slices: x86_64.",
           "The designated requirement for the requested architecture is unavailable because codesign reported it unsigned.",
         ]),
       );
@@ -258,22 +604,18 @@ it.each([
 });
 
 it("retains native inventory facts from captured Apple tool output", async () => {
-  const outputs: Record<string, string> = {};
-  for (const tool of ["lipo", "otool", "nm", "dwarfdump", "vtool"])
-    outputs[tool] = await fixture(`dyld-inventory/${tool}.txt`);
-  outputs.otool = withOtoolMachHeader(outputs.otool ?? "");
-  outputs["nm:-gju"] = "_puts\n_fixture_weak\n";
-  outputs["dyld_info:-imports"] = await fixture("dyld-inventory/imports.txt");
   const exportsOutput = await fixture("dyld-inventory/exports.txt");
-  outputs["dyld_info:-exports"] = exportsOutput;
-  const client = new NativeMacOSProvider(
-    {},
-    new FixtureRunner(outputs),
-    "darwin",
-  ).createClient(machoTarget("/private/fixture"));
-  const execution = await client.execute("inspect_macho", {});
-  if (!execution.ok) throw execution.error;
-  expect(execution.value.result).toMatchObject({
+  const runner = await appleToolOutputs({
+    "nm:-gju": "_puts\n_fixture_weak\n",
+    "dyld_info:-imports": await fixture("dyld-inventory/imports.txt"),
+    "dyld_info:-exports": exportsOutput,
+  });
+  const inspection = await inspected(
+    "inspect_macho",
+    runner,
+    await inventoryTarget(true),
+  );
+  expect(inspection).toMatchObject({
     imports: {
       items: [
         {
@@ -314,26 +656,12 @@ it("retains native inventory facts from captured Apple tool output", async () =>
   expect(
     parseDyldImports(await fixture("dyld-imports.txt"), false).items,
   ).toEqual([
-    {
-      name: "__Block_copy",
-      raw_name: null,
-      name_status: "exact",
-      addend: null,
-      address: null,
-      weak: null,
-      reexport: null,
-      source: "libSystem",
-    },
-    {
+    importRow({ name: "__Block_copy", source: "libSystem" }),
+    importRow({
       name: "_objc_bp_assist_cfg_np",
-      raw_name: null,
-      name_status: "exact",
-      addend: null,
-      address: null,
       weak: true,
-      reexport: null,
       source: "libSystem",
-    },
+    }),
   ]);
   expect(
     parseDyldExports(
@@ -342,26 +670,18 @@ it("retains native inventory facts from captured Apple tool output", async () =>
       new Set(),
     ),
   ).toEqual([
-    {
+    exportRow({
       name: "__ZNKSt10bad_typeid4whatEv",
-      address: null,
-      weak: null,
       reexport: true,
       source: "libc++abi",
-    },
+    }),
   ]);
-  expect(parseDyldExports(exportsOutput, null, new Set())).toContainEqual({
-    name: "_fixture_export",
-    address: null,
-    weak: null,
-    reexport: false,
-    source: null,
-  });
+  expect(parseDyldExports(exportsOutput, null, new Set())).toContainEqual(
+    exportRow({ name: "_fixture_export" }),
+  );
 });
 
 it("preserves literal import suffixes and whitespace through native inspection", async () => {
-  // Actual Apple dyld_info output for .quad references in an inert arm64
-  // executable, linked with -no_fixup_chains and -undefined dynamic_lookup.
   const imports = [
     "    -imports:",
     "        _leading  (from <flat-namespace>)",
@@ -370,14 +690,12 @@ it("preserves literal import suffixes and whitespace through native inspection",
     "      _weak [weak-import] (from <flat-namespace>)",
     "",
   ].join("\n");
-  const client = new NativeMacOSProvider(
-    {},
-    new FixtureRunner({ "dyld_info:-imports": imports }),
-    "darwin",
-  ).createClient(machoTarget("/private/fixture"));
-  const execution = await client.execute("inspect_macho", {});
-  if (!execution.ok) throw execution.error;
-  expect(execution.value.result).toMatchObject({
+  const inspection = await inspected(
+    "inspect_macho",
+    inventoryRunner({ "dyld_info:-imports": imports }),
+    await inventoryTarget(),
+  );
+  expect(inspection).toMatchObject({
     imports: {
       exhaustive: false,
       items: [
@@ -415,42 +733,27 @@ it("retains unfamiliar and competing import boundaries as unknown", () => {
     "_literal  (from name)  (from library)",
   ])
     expect(parseDyldImports(`      ${row}`, false).items).toEqual([
-      {
-        name: null,
-        raw_name: row,
-        name_status: "ambiguous",
-        addend: null,
-        address: null,
-        weak: null,
-        reexport: null,
-        source: null,
-      },
+      importRow({ raw_name: row, name_status: "ambiguous" }),
     ]);
 });
 
 it("uses independent undefined names to resolve chained producer spacing", async () => {
-  const outputs: Record<string, string> = {};
-  for (const tool of ["lipo", "otool", "nm", "dwarfdump", "vtool"])
-    outputs[tool] = await fixture(`dyld-inventory/${tool}.txt`);
-  outputs.otool = withOtoolMachHeader(outputs.otool ?? "");
-  outputs["nm:-gju"] =
-    "  _leading\n_literal [weak-import]\n_trailing  \n_weak\n";
-  // Actual forced-chained output from the same inert assembler references.
-  outputs["dyld_info:-imports"] = [
-    "    -imports:",
-    "      0x0000  _weak [weak-import] (from <flat-namespace>)",
-    "      0x0001  _trailing    (from <flat-namespace>)",
-    "      0x0002  _literal [weak-import]  (from <flat-namespace>)",
-    "      0x0003    _leading  (from <flat-namespace>)",
-  ].join("\n");
-  const client = new NativeMacOSProvider(
-    {},
-    new FixtureRunner(outputs),
-    "darwin",
-  ).createClient(machoTarget("/private/fixture"));
-  const execution = await client.execute("inspect_macho", {});
-  if (!execution.ok) throw execution.error;
-  expect(execution.value.result).toMatchObject({
+  const runner = await appleToolOutputs({
+    "nm:-gju": "  _leading\n_literal [weak-import]\n_trailing  \n_weak\n",
+    "dyld_info:-imports": [
+      "    -imports:",
+      "      0x0000  _weak [weak-import] (from <flat-namespace>)",
+      "      0x0001  _trailing    (from <flat-namespace>)",
+      "      0x0002  _literal [weak-import]  (from <flat-namespace>)",
+      "      0x0003    _leading  (from <flat-namespace>)",
+    ].join("\n"),
+  });
+  const inspection = await inspected(
+    "inspect_macho",
+    runner,
+    await inventoryTarget(true),
+  );
+  expect(inspection).toMatchObject({
     imports: {
       items: [
         { name: "_weak", weak: true, name_status: "exact" },
@@ -467,50 +770,271 @@ it("uses independent undefined names to resolve chained producer spacing", async
   });
 });
 
+it("names chained imports from the binary's import table when the symbol table omits them", async () => {
+  const runner = await appleToolOutputs({
+    "nm:-gju": "",
+    "dyld_info:-imports": [
+      "    -imports:",
+      "      0x0000  __Z3inli  (from <weak-def-coalesce>)",
+      "      0x0001  _$s10AppIntents0A4EnumMp  (from AppIntents)",
+    ].join("\n"),
+  });
+  const inspection = await inspected(
+    "inspect_macho",
+    runner,
+    await inventoryTarget(
+      true,
+      chainedImportPayload(["__Z3inli", "_$s10AppIntents0A4EnumMp"]),
+    ),
+  );
+  expect(inspection).toMatchObject({
+    imports: {
+      items: [
+        {
+          name: "__Z3inli",
+          name_status: "exact",
+          source: "<weak-def-coalesce>",
+        },
+        {
+          name: "_$s10AppIntents0A4EnumMp",
+          name_status: "exact",
+          source: "AppIntents",
+        },
+      ],
+    },
+  });
+  expect(JSON.stringify(inspection)).not.toContain('"-gju"');
+});
+
+it("names each chained row by its ordinal when the table holds both spacing readings", async () => {
+  const runner = await appleToolOutputs({
+    "nm:-gju": "_foo\n",
+    "dyld_info:-imports": [
+      "    -imports:",
+      "      0x0000  _foo  (from <weak-def-coalesce>)",
+      "      0x0001   _foo  (from <weak-def-coalesce>)",
+    ].join("\n"),
+  });
+  const inspection = await inspected(
+    "inspect_macho",
+    runner,
+    await inventoryTarget(true, chainedImportPayload(["_foo", " _foo"])),
+  );
+  expect(inspection).toMatchObject({
+    imports: {
+      items: [
+        { name: "_foo", name_status: "exact" },
+        { name: " _foo", name_status: "exact" },
+      ],
+    },
+  });
+});
+
+it("records why an unusable chained import table falls back to the symbol table", async () => {
+  const runner = await appleToolOutputs({
+    "nm:-gju": "__Z3inli\n",
+    "dyld_info:-imports": [
+      "    -imports:",
+      "      0x0000  __Z3inli  (from libc++)",
+    ].join("\n"),
+  });
+  const payload = chainedImportPayload(["__Z3inli"]);
+  payload.writeUInt32LE(1, 24);
+  const inspection = await inspected(
+    "inspect_macho",
+    runner,
+    await inventoryTarget(true, payload),
+  );
+  expect(inspection).toMatchObject({
+    imports: { items: [{ name: "__Z3inli", name_status: "exact" }] },
+    limitations: expect.arrayContaining([
+      expect.stringContaining(
+        "Compressed chained-fixup symbol names are not supported",
+      ),
+    ]),
+  });
+  expect(JSON.stringify(inspection)).toContain('"-gju"');
+});
+
+it("keeps a chained row unknown when its ordinal is outside the import table", () => {
+  const output = "      0x0005  _foo  (from library)";
+  expect(parseDyldImports(output, true, undefined, ["_foo"]).items).toEqual([
+    importRow({
+      raw_name: output.slice(6),
+      name_status: "ambiguous",
+      source: "library",
+    }),
+  ]);
+});
+
+it("separates a printed chained bind addend from the import-table name", () => {
+  const output = [
+    "      0x0000  __ZTVN10__cxxabiv117__class_type_infoE+0x10  (from libc++)",
+    "      0x0001  __ZTISt9exception  (from libc++)",
+    "      0x0002  _fixture_weak+0x8 [weak-import] (from libFixture)",
+    "      0x0003  _fixture_data+0x1F881F67  (from libFixture)",
+    "      0x0004  _fixture_data  (from libFixture)",
+  ].join("\n");
+  const table = [
+    "__ZTVN10__cxxabiv117__class_type_infoE",
+    "__ZTISt9exception",
+    "_fixture_weak",
+    "_fixture_data",
+    "_fixture_data",
+  ];
+  expect(parseDyldImports(output, true)).toMatchObject({
+    needsNameInventory: true,
+    needsImportTable: true,
+  });
+  const exact = (
+    name: string,
+    addend: string | null,
+    source: string,
+    weak: boolean | null = null,
+  ) => importRow({ name, addend, source, weak });
+  expect(parseDyldImports(output, true, undefined, table)).toEqual({
+    needsNameInventory: false,
+    needsImportTable: false,
+    items: [
+      exact("__ZTVN10__cxxabiv117__class_type_infoE", "0x10", "libc++"),
+      exact("__ZTISt9exception", null, "libc++"),
+      exact("_fixture_weak", "0x8", "libFixture", true),
+      exact("_fixture_data", "0x1F881F67", "libFixture"),
+      exact("_fixture_data", null, "libFixture"),
+    ],
+  });
+});
+
+it("asks for the import table when only a one-space chained row has a suffix", () => {
+  const output = "      0x0000 _fixture_data+0x4  (from libFixture)";
+  expect(parseDyldImports(output, true)).toMatchObject({
+    needsNameInventory: false,
+    needsImportTable: true,
+    items: [{ name: null, raw_name: "_fixture_data+0x4" }],
+  });
+  expect(
+    parseDyldImports(output, true, undefined, ["_fixture_data"]).items,
+  ).toMatchObject([
+    { name: "_fixture_data", name_status: "exact", addend: "0x4" },
+  ]);
+  expect(
+    parseDyldImports("      _literal+0x4  (from libFixture)", false),
+  ).toMatchObject({ needsImportTable: false });
+});
+
+it("keeps a literal suffix and an unmatched table name apart from an addend", () => {
+  const output = [
+    "      0x0000  _literal+0x4  (from libFixture)",
+    "      0x0001  _other+0x4  (from libFixture)",
+    "      0x0002  _fixture_data+0x  (from libFixture)",
+    "      0x0003  _fixture_data+0x4-  (from libFixture)",
+    "      0x0004  _fixture_data+0X4  (from libFixture)",
+  ].join("\n");
+  expect(
+    parseDyldImports(output, true, undefined, [
+      "_literal+0x4",
+      "_fixture_data",
+      "_fixture_data",
+      "_fixture_data",
+      "_fixture_data",
+    ]).items,
+  ).toMatchObject([
+    { name: "_literal+0x4", name_status: "exact", addend: null },
+    {
+      name: null,
+      raw_name: "0x0001  _other+0x4  (from libFixture)",
+      name_status: "ambiguous",
+      addend: null,
+    },
+    { name: null, name_status: "ambiguous", addend: null },
+    { name: null, name_status: "ambiguous", addend: null },
+    {
+      name: null,
+      raw_name: "0x0004  _fixture_data+0X4  (from libFixture)",
+      name_status: "ambiguous",
+      addend: null,
+    },
+  ]);
+});
+
 it("keeps missing and competing undefined-name matches unknown", () => {
   const output = "      0x0000  _literal  (from library)";
   expect(parseDyldImports(output, true).needsNameInventory).toBe(true);
   for (const names of [new Set<string>(), new Set(["_literal", " _literal"])])
     expect(parseDyldImports(output, true, names)).toEqual({
       needsNameInventory: false,
+      needsImportTable: false,
       items: [
-        {
-          name: null,
+        importRow({
           raw_name: "0x0000  _literal  (from library)",
           name_status: "ambiguous",
-          addend: null,
-          address: null,
-          weak: null,
-          reexport: null,
           source: "library",
-        },
+        }),
       ],
     });
 });
 
 it("reports a chained bind addend separately in native inspection", async () => {
-  const outputs: Record<string, string> = {};
-  for (const tool of ["lipo", "otool", "nm", "dwarfdump", "vtool"])
-    outputs[tool] = await fixture(`dyld-inventory/${tool}.txt`);
-  outputs.otool = withOtoolMachHeader(
-    `${outputs.otool ?? ""}Load command 17
-      cmd LC_DYLD_CHAINED_FIXUPS
-  cmdsize 16
-    dataoff 100
-   datasize 20
-`,
+  const runner = await appleToolOutputs({
+    "nm:-gju": "_fixture_data\n",
+    "dyld_info:-imports":
+      "-imports:\n      0x0000 _fixture_data  (from libFixture)\n      0x0001 _fixture_data+0x4  (from libFixture)\n",
+    "dyld_info:-exports": await fixture("dyld-inventory/exports.txt"),
+  });
+  const inspection = await inspected(
+    "inspect_macho",
+    runner,
+    await inventoryTarget(
+      true,
+      chainedImportPayload(["_fixture_data", "_fixture_data"]),
+    ),
   );
-  outputs["dyld_info:-imports"] =
-    "-imports:\n      0x0000 _fixture_data  (from libFixture)\n      0x0001 _fixture_data+0x4  (from libFixture)\n";
-  outputs["dyld_info:-exports"] = await fixture("dyld-inventory/exports.txt");
-  const client = new NativeMacOSProvider(
-    {},
-    new FixtureRunner(outputs),
-    "darwin",
-  ).createClient(machoTarget("/private/fixture"));
-  const execution = await client.execute("inspect_macho", {});
-  if (!execution.ok) throw execution.error;
-  expect(execution.value.result).toMatchObject({
+  expect(inspection).toMatchObject({
+    imports: {
+      exhaustive: false,
+      limitations: expect.not.arrayContaining([
+        "Import text contains name, flags, library, or addend boundaries whose split is ambiguous.",
+      ]),
+      items: [
+        {
+          name: "_fixture_data",
+          runtime_name: "fixture_data",
+          raw_name: null,
+          name_status: "exact",
+          addend: null,
+          source: "libFixture",
+        },
+        {
+          name: "_fixture_data",
+          runtime_name: "fixture_data",
+          raw_name: null,
+          name_status: "exact",
+          addend: "0x4",
+          source: "libFixture",
+        },
+      ],
+    },
+  });
+  expect(JSON.stringify(inspection)).not.toContain('"-gju"');
+});
+
+it("keeps a chained bind addend ambiguous when the import table is unusable", async () => {
+  const runner = await appleToolOutputs({
+    "dyld_info:-imports":
+      "-imports:\n      0x0000 _fixture_data  (from libFixture)\n      0x0001 _fixture_data+0x4  (from libFixture)\n",
+    "dyld_info:-exports": await fixture("dyld-inventory/exports.txt"),
+  });
+  const inspection = await inspected(
+    "inspect_macho",
+    runner,
+    await inventoryTarget(true),
+  );
+  expect(inspection).toMatchObject({
+    limitations: expect.arrayContaining([
+      expect.stringMatching(
+        /^The chained-fixup import table is unusable \(.+\); chained import names ending in a \+0x suffix stay ambiguous\.$/u,
+      ),
+    ]),
     imports: {
       exhaustive: false,
       limitations: expect.arrayContaining([
@@ -545,28 +1069,20 @@ it("reports a chained bind addend separately in native inspection", async () => 
 });
 
 it("reports a renamed re-export once under its exported name", async () => {
-  const client = new NativeMacOSProvider(
-    {},
-    new FixtureRunner({
+  const inspection = await inspected(
+    "inspect_macho",
+    inventoryRunner({
       "dyld_info:-exports": await fixture(
         "dyld-inventory/renamed-reexports.txt",
       ),
       nm: "_foo_renamed\n_own\n",
     }),
-    "darwin",
-  ).createClient(machoTarget("/private/fixture"));
-  const execution = await client.execute("inspect_macho", {});
-  if (!execution.ok) throw execution.error;
-  expect(execution.value.result).toMatchObject({
+    await inventoryTarget(),
+  );
+  expect(inspection).toMatchObject({
     exports: {
       items: [
-        {
-          name: "_foo_renamed",
-          address: null,
-          weak: null,
-          reexport: true,
-          source: "libfoo",
-        },
+        exportRow({ name: "_foo_renamed", reexport: true, source: "libfoo" }),
         { name: "_own", reexport: false, source: null },
       ],
       limitations: [
@@ -578,8 +1094,6 @@ it("reports a renamed re-export once under its exported name", async () => {
 });
 
 it("splits re-export rows at the source library", () => {
-  // dyld_info -exports rows for synthetic dylibs: a source symbol named
-  // `operator()`, and a library whose install name contains ` from `.
   expect(
     parseDyldExports(
       [
@@ -591,61 +1105,28 @@ it("splits re-export rows at the source library", () => {
       new Set(["_call_renamed", "_g", "_nested"]),
     ),
   ).toEqual([
-    {
+    exportRow({
       name: "_call_renamed",
-      address: null,
-      weak: null,
       reexport: true,
       source: "libfoo",
       sourceSymbol: "operator()",
-    },
-    {
-      name: "_g",
-      address: null,
-      weak: null,
-      reexport: true,
-      source: "lib from foo",
-    },
-    {
-      name: "_nested",
-      address: null,
-      weak: null,
-      reexport: true,
-      source: "lib (from foo)",
-    },
+    }),
+    exportRow({ name: "_g", reexport: true, source: "lib from foo" }),
+    exportRow({ name: "_nested", reexport: true, source: "lib (from foo)" }),
   ]);
 });
 
 it("retains symbol names containing spaces in dyld inventory rows", () => {
   expect(
     parseDyldImports("      _entry with space  (from fixture)", false).items,
-  ).toEqual([
-    {
-      name: "_entry with space",
-      raw_name: null,
-      name_status: "exact",
-      addend: null,
-      address: null,
-      weak: null,
-      reexport: null,
-      source: "fixture",
-    },
-  ]);
+  ).toEqual([importRow({ name: "_entry with space", source: "fixture" })]);
   expect(
     parseDyldExports(
       "  offset symbol\n  0x00000348  _entry with space",
       "0x0",
       new Set(),
     ),
-  ).toEqual([
-    {
-      name: "_entry with space",
-      address: "0x348",
-      weak: null,
-      reexport: false,
-      source: null,
-    },
-  ]);
+  ).toEqual([exportRow({ name: "_entry with space", address: "0x348" })]);
   expect(
     parseDyldExports(
       "[re-export] _entry with space (from fixture)",
@@ -653,73 +1134,21 @@ it("retains symbol names containing spaces in dyld inventory rows", () => {
       new Set(),
     ),
   ).toEqual([
-    {
-      name: "_entry with space",
-      address: null,
-      weak: null,
-      reexport: true,
-      source: "fixture",
-    },
+    exportRow({ name: "_entry with space", reexport: true, source: "fixture" }),
   ]);
   expect(
     parseDyldExports("0x123 _weak with space [weak-def]", null, new Set()),
   ).toEqual([
-    {
-      name: "_weak with space",
-      address: "0x123",
-      weak: true,
-      reexport: false,
-      source: null,
-    },
+    exportRow({ name: "_weak with space", address: "0x123", weak: true }),
   ]);
 });
-
-it.each([
-  ["0001", "0002"],
-  [" seg ", " sec "],
-])(
-  "preserves exact segment %j and section %j names from otool",
-  (segment, section) => {
-    const parsed = parseOtoolLoadCommands(
-      withOtoolMachHeader(`Load command 0
-      cmd LC_SEGMENT_64
-  cmdsize 152
-  segname ${segment}
-   vmaddr 0x0000000000004000
-   vmsize 0x0000000000004000
-  fileoff 16384
- filesize 16384
-  maxprot 0x00000003
- initprot 0x00000003
-   nsects 1
-    flags 0x4
-Section
-  sectname ${section}
-   segname ${segment}
-      addr 0x0000000000004000
-      size 0x0000000000000008
-    offset 16384
-     align 2^0 (1)
-    reloff 0
-    nreloc 0
-     flags 0x00000000
- reserved1 0
- reserved2 0
-`),
-    );
-    expect(parsed.segments[0]).toMatchObject({
-      name: segment,
-      file_offset: 16384,
-      sections: [{ segment, name: section, size: 8 }],
-    });
-  },
-);
 
 const signatureRunner = (outputs: {
   readonly signed: string;
   readonly unsigned: string;
   readonly entitlements: string;
   readonly unsignedHeader?: boolean;
+  readonly unsignedSelector?: string;
 }): NativeCommandRunner => ({
   async run(
     tool: string,
@@ -733,7 +1162,7 @@ const signatureRunner = (outputs: {
       ? { output: outputs.unsigned, exitCode: 1 }
       : arguments_.includes("--entitlements")
         ? { output: outputs.entitlements, exitCode: 0 }
-        : architecture === "x86_64"
+        : architecture === (outputs.unsignedSelector ?? "x86_64")
           ? { output: outputs.unsigned, exitCode: 1 }
           : { output: outputs.signed, exitCode: 0 };
     const response =
@@ -751,7 +1180,6 @@ const signatureRunner = (outputs: {
       toolVersion: null,
       versionReason: "fixture",
       arguments: [...arguments_],
-      // Entitlements XML is printed to stdout; diagnostics to stderr.
       ...(response.exitCode === 0 && arguments_.includes("--entitlements")
         ? {
             stdout: response.output,
@@ -778,39 +1206,6 @@ const signatureRunner = (outputs: {
   },
 });
 
-it.each([
-  "/tmp/Load command 12/plugin.dylib",
-  "@rpath/plugin-Load command 34.dylib",
-])(
-  "keeps load-command-looking text inside native install names: %s",
-  (installName) => {
-    const parsed = parseOtoolLoadCommands(
-      withOtoolMachHeader(`Load command 0
-          cmd LC_ID_DYLIB
-      cmdsize 80
-         name ${installName} (offset 24)
-   time stamp 2 Thu Jan  1 00:00:02 1970
-      current version 3.2.1
-compatibility version 1.0.0
-Load command 1
-          cmd LC_UUID
-      cmdsize 24
-         uuid 01234567-89AB-CDEF-0123-456789ABCDEF
-`),
-    );
-    expect(parsed.commands.map(({ index, kind }) => ({ index, kind }))).toEqual(
-      [
-        { index: 0, kind: "LC_ID_DYLIB" },
-        { index: 1, kind: "LC_UUID" },
-      ],
-    );
-    expect(parsed.commands[0]?.fields.name).toBe(`${installName} (offset 24)`);
-    expect(parsed.dependencies).toEqual([]);
-    expect(parsed.commands[1]?.fields.uuid).toBe(
-      "01234567-89AB-CDEF-0123-456789ABCDEF",
-    );
-  },
-);
 it.each(["weak-def", "absolute", "literal suffix"])(
   "preserves an nm-proven export name ending in [%s]",
   (suffix) => {
@@ -821,24 +1216,14 @@ it.each(["weak-def", "absolute", "literal suffix"])(
         "0x1000",
         new Set([name]),
       ),
-    ).toEqual([
-      { name, address: "0x1120", weak: null, reexport: false, source: null },
-    ]);
+    ).toEqual([exportRow({ name, address: "0x1120" })]);
   },
 );
 
 it("keeps true weak annotations when nm establishes the unannotated name", () => {
   expect(
     parseDyldExports("0x120 _weak [weak-def]", null, new Set(["_weak"])),
-  ).toEqual([
-    {
-      name: "_weak",
-      address: "0x120",
-      weak: true,
-      reexport: false,
-      source: null,
-    },
-  ]);
+  ).toEqual([exportRow({ name: "_weak", address: "0x120", weak: true })]);
 });
 
 it("retains chained import suffixes as ambiguous raw text", () => {
@@ -848,51 +1233,28 @@ it("retains chained import suffixes as ambiguous raw text", () => {
       true,
     ).items,
   ).toEqual([
-    {
-      name: "_fixture_data",
-      raw_name: null,
-      name_status: "exact",
-      addend: null,
-      address: null,
-      weak: null,
-      reexport: null,
-      source: "libFixture",
-    },
-    {
-      name: null,
+    importRow({ name: "_fixture_data", source: "libFixture" }),
+    importRow({
       raw_name: "_fixture_data+0x4",
       name_status: "ambiguous",
-      addend: null,
-      address: null,
-      weak: null,
-      reexport: null,
       source: "libFixture",
-    },
-    {
-      name: null,
+    }),
+    importRow({
       raw_name: "_fixture_weak+0x8",
       name_status: "ambiguous",
-      addend: null,
-      address: null,
       weak: true,
-      reexport: null,
       source: "libFixture",
-    },
+    }),
   ]);
   expect(
     parseDyldImports("      0x0001 _literal+0x4  (from libFixture)", true)
       .items,
   ).toEqual([
-    {
-      name: null,
+    importRow({
       raw_name: "_literal+0x4",
       name_status: "ambiguous",
-      addend: null,
-      address: null,
-      weak: null,
-      reexport: null,
       source: "libFixture",
-    },
+    }),
   ]);
   expect(
     parseDyldImports("      _literal+0x4  (from libFixture)", false).items,
@@ -912,41 +1274,20 @@ it("leaves an ambiguous short and literal name to the caller's nm inventory", ()
 it("retains unmatched re-export rows when the known export inventory is incomplete", () => {
   expect(
     parseDyldExports("[re-export] _g (from libfoo)", null, new Set(["_own"])),
-  ).toEqual([
-    {
-      name: "_g",
-      address: null,
-      weak: null,
-      reexport: true,
-      source: "libfoo",
-    },
-  ]);
+  ).toEqual([exportRow({ name: "_g", reexport: true, source: "libfoo" })]);
 });
 
-it("retains annotation parsing without nm name evidence", () => {
-  expect(parseDyldExports("0x120 _weak [weak-def]", null, new Set())).toEqual([
-    {
-      name: "_weak",
-      address: "0x120",
-      weak: true,
-      reexport: false,
-      source: null,
-    },
-  ]);
-});
-
-/** Replay fixtures, answering nm by whether its dyld-info pass is disabled. */
 const symbolTableRunner = (
   outputs: Readonly<Record<string, string>>,
   nm: { readonly symbolTable: string; readonly withDyldInfo: string },
 ) => {
   const nmArguments: (readonly string[])[] = [];
   const replay = (output: string) =>
-    new FixtureRunner({ ...outputs, nm: output });
+    inventoryRunner({ ...outputs, nm: output });
   const runner: NativeCommandRunner = {
     run: (tool, arguments_) => {
       if (tool !== "nm") return replay("").run(tool, arguments_);
-      nmArguments.push(arguments_);
+      nmArguments.push([...arguments_.slice(0, -1), "/private/fixture"]);
       return replay(
         arguments_.includes("--no-dyldinfo") ? nm.symbolTable : nm.withDyldInfo,
       ).run(tool, arguments_);
@@ -955,7 +1296,6 @@ const symbolTableRunner = (
   return { runner, nmArguments };
 };
 
-/** nm arguments in provenance, which records the artifact operand as a placeholder. */
 const nmCommands = (result: unknown) =>
   (result as { provenance: { tool: string; command: string[] }[] }).provenance
     .filter(({ tool }) => tool === "nm")
@@ -967,20 +1307,20 @@ it("reads exports from the symbol table without llvm-nm's dyld-info pass", async
     { "dyld_info:-exports": await fixture("dyld-inventory/exports.txt") },
     { symbolTable: names, withDyldInfo: names },
   );
-  const execution = await new NativeMacOSProvider({}, runner, "darwin")
-    .createClient(machoTarget("/private/fixture"))
-    .execute("inspect_macho", {});
-  if (!execution.ok) throw execution.error;
+  const inspection = await inspected(
+    "inspect_macho",
+    runner,
+    await inventoryTarget(),
+  );
   expect(nmArguments).toEqual([
     ["-gjU", "--no-dyldinfo", "-arch", "arm64", "/private/fixture"],
   ]);
-  expect(nmCommands(execution.value.result)).toEqual(nmArguments);
+  expect(nmCommands(inspection)).toEqual(nmArguments);
 });
 
-it("binds leading-space exports to their exact nm identities", async () => {
-  // Real clang dylib: .globl "  _spaced"; "  _spaced": ret; .globl _spaced; _spaced: ret.
-  // dyld_info separates the address from the literal symbol with two spaces.
-  const names = "  _spaced\n_spaced\n";
+it("merges exact export identities with the first available dyld facts", async () => {
+  const names =
+    "  _spaced\n_spaced\ntrailing\ntrailing\r\n_nmOnly\n_spaced\n_ambiguous\n_ambiguous [weak-def]\n";
   const { runner, nmArguments } = symbolTableRunner(
     {
       "dyld_info:-exports": [
@@ -989,56 +1329,36 @@ it("binds leading-space exports to their exact nm identities", async () => {
         "        offset      symbol",
         "        0x000002A0    _spaced",
         "        0x000002A4  _spaced",
-        "",
-      ].join("\n"),
-    },
-    { symbolTable: names, withDyldInfo: names },
-  );
-  const execution = await new NativeMacOSProvider({}, runner, "darwin")
-    .createClient(machoTarget("/private/fixture"))
-    .execute("inspect_macho", {});
-  if (!execution.ok) throw execution.error;
-  expect(nmArguments).toHaveLength(1);
-  const exported = (
-    execution.value.result as {
-      exports: { items: { name: string; address: string | null }[] };
-    }
-  ).exports.items;
-  expect(exported).toEqual([
-    expect.objectContaining({ name: "  _spaced", address: "0x1000002a0" }),
-    expect.objectContaining({ name: "_spaced", address: "0x1000002a4" }),
-  ]);
-});
-
-it("keeps an export name ending in a carriage return distinct", async () => {
-  // Captured from a clang executable exporting "trailing\r" and "trailing".
-  const names = "__mh_execute_header\n_main\ntrailing\ntrailing\r\n";
-  const { runner, nmArguments } = symbolTableRunner(
-    {
-      "dyld_info:-exports": [
-        "fixture [arm64]:",
-        "    -exports:",
-        "        offset      symbol",
-        "        0x00000000  __mh_execute_header",
-        "        0x00000338  _main",
         "        0x00000330  trailing",
         "        0x00000328  trailing\r",
+        "        0x000002A8  _spaced",
+        "        0x00000400  _ambiguous [weak-def]",
         "",
       ].join("\n"),
     },
     { symbolTable: names, withDyldInfo: names },
   );
-  const execution = await new NativeMacOSProvider({}, runner, "darwin")
-    .createClient(machoTarget("/private/fixture"))
-    .execute("inspect_macho", {});
-  if (!execution.ok) throw execution.error;
+  const inspection = await inspected(
+    "inspect_macho",
+    runner,
+    await inventoryTarget(),
+  );
   expect(nmArguments).toHaveLength(1);
-  const exported = (
-    execution.value.result as {
-      exports: { items: { name: string; address: string | null }[] };
-    }
-  ).exports.items.filter(({ name }) => name.startsWith("trailing"));
-  expect(exported).toEqual([
+  const { exports } = inspectMachoSchema.parse(inspection);
+  expect(exports.items).toEqual([
+    expect.objectContaining({ name: "  _spaced", address: "0x1000002a0" }),
+    expect.objectContaining({
+      name: "_ambiguous",
+      address: null,
+      source: "nm",
+    }),
+    expect.objectContaining({
+      name: "_ambiguous [weak-def]",
+      address: null,
+      source: "nm",
+    }),
+    expect.objectContaining({ name: "_nmOnly", address: null, source: "nm" }),
+    expect.objectContaining({ name: "_spaced", address: "0x1000002a4" }),
     expect.objectContaining({ name: "trailing", address: "0x100000330" }),
     expect.objectContaining({ name: "trailing\r", address: "0x100000328" }),
   ]);
@@ -1054,19 +1374,19 @@ it("reruns nm with its dyld-info pass when a stripped symbol table omits trie ex
     },
     { symbolTable: "", withDyldInfo: trieNames },
   );
-  const execution = await new NativeMacOSProvider({}, runner, "darwin")
-    .createClient(machoTarget("/private/fixture"))
-    .execute("inspect_macho", {});
-  if (!execution.ok) throw execution.error;
+  const inspection = await inspected(
+    "inspect_macho",
+    runner,
+    await inventoryTarget(),
+  );
   const rerun = ["-gjU", "-arch", "arm64", "/private/fixture"];
   expect(nmArguments).toEqual([
     ["-gjU", "--no-dyldinfo", "-arch", "arm64", "/private/fixture"],
     rerun,
   ]);
-  // Provenance names the nm run whose output the exports came from.
-  expect(nmCommands(execution.value.result)).toEqual([rerun]);
+  expect(nmCommands(inspection)).toEqual([rerun]);
   const exported = (
-    execution.value.result as { exports: { items: { name: string }[] } }
+    inspection as { exports: { items: { name: string }[] } }
   ).exports.items.map(({ name }) => name);
   expect(exported).toEqual(trieNames.trim().split("\n").sort());
 });
@@ -1080,20 +1400,50 @@ it("reruns nm with its dyld-info pass when a dyld_info export row is unreadable"
     },
     { symbolTable: names, withDyldInfo: names },
   );
-  const execution = await new NativeMacOSProvider({}, runner, "darwin")
-    .createClient(machoTarget("/private/fixture"))
-    .execute("inspect_macho", {});
-  if (!execution.ok) throw execution.error;
+  await inspected("inspect_macho", runner, await inventoryTarget());
   expect(nmArguments.map((arguments_) => arguments_.slice(0, 2))).toEqual([
     ["-gjU", "--no-dyldinfo"],
     ["-gjU", "-arch"],
   ]);
 });
 
+it("lets codesign select the only slice of a thin arm64e target", async () => {
+  const path = join(
+    await createTestTempDirectory("rea-thin-signature-"),
+    "fixture",
+  );
+  await writeFile(path, machoImage({ cpu: CPU.arm64e }));
+  const calls: (readonly string[])[] = [];
+  const display = (await fixture("codesign.txt")).replace(
+    /^Format=.*$/mu,
+    "Format=Mach-O thin (arm64e)",
+  );
+  const runner: NativeCommandRunner = {
+    run(tool, args, options) {
+      calls.push(args);
+      return new FixtureRunner({ codesign: display }).run(tool, args, options);
+    },
+  };
+  const inspection = await inspected(
+    "inspect_signature",
+    runner,
+    await nativeMachoTargetForFile(path),
+  );
+  expect(inspection).toMatchObject({
+    signed: true,
+    slices: { described: "arm64e", architectures: [], checked: [] },
+  });
+  expect(calls).toHaveLength(3);
+  expect(calls.every((args) => !args.includes("-a"))).toBe(true);
+});
+
 it.each(["arm64", "x86_64"] as const)(
   "binds every signature facet to the requested %s slice when all slices are signed",
   async (architecture) => {
-    const registered = await signatureTarget();
+    const target = await universalTarget(
+      [CPU.x86_64, CPU.arm64],
+      architecture === "x86_64" ? "x64" : "arm64",
+    );
     const display = (await fixture("codesign.txt")).replace(
       /^Format=.*$/mu,
       "Format=Mach-O universal (x86_64 arm64)",
@@ -1114,11 +1464,8 @@ it.each(["arm64", "x86_64"] as const)(
         return new FixtureRunner({ codesign: output }).run(tool, args, options);
       },
     };
-    const result = await new NativeMacOSProvider({}, runner, "darwin")
-      .createClient({ ...registered, architecture })
-      .execute("inspect_signature", {});
-    if (!result.ok) throw result.error;
-    expect(result.value.result).toMatchObject({
+    const inspection = await inspected("inspect_signature", runner, target);
+    expect(inspection).toMatchObject({
       identifier: `com.example.${architecture}`,
       designated_requirement: `identifier com.example.${architecture}`,
       entitlements: { slice: architecture },

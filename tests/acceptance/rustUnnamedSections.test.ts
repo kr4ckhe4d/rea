@@ -3,9 +3,11 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect } from "vitest";
 
-import { toolContract } from "../../src/contracts/toolContracts.js";
+import { contractNamed } from "../../src/cli/contractCliDescription.js";
+import { RUST_TOOL_CONTRACTS } from "../../src/contracts/rust/rustToolContracts.js";
 import { rustBinarySchema } from "../../src/domain/rust/rustBinary.js";
 import { connectLocalToolsMcp } from "../fixtures/localToolsMcp.js";
+import { expectCliMcpEvidenceParity } from "../fixtures/cliMcpEvidenceParity.js";
 import {
   RUSTC_HASH,
   rustElfSectionNameFixture,
@@ -25,13 +27,14 @@ cliTest(
       if (name === "writable") bytes.writeBigUInt64LE(3n, 384 + 8);
       const path = join(root, `${name}.elf`);
       await writeFile(path, bytes);
-      const output = await cli.sharedCliRun!({
+      const output = await cli.run({
         arguments: ["inspect-rust-binary", path, "--json"],
       });
       expect(output.exitCode, output.stderr).toBe(0);
-      const evidence = toolContract("inspect_rust_binary").outputSchema.parse(
-        output.json,
-      );
+      const evidence = contractNamed(
+        RUST_TOOL_CONTRACTS,
+        "inspect_rust_binary",
+      ).outputSchema.parse(output.json);
       const report = rustBinarySchema.parse(evidence.normalized_result);
       expect(report.artifact.sha256).toBe(
         createHash("sha256").update(bytes).digest("hex"),
@@ -51,7 +54,7 @@ cliTest(
         );
       const response = await call("inspect_rust_binary", { path });
       expect(response.isError, JSON.stringify(response)).not.toBe(true);
-      expect(response.structuredContent).toEqual(evidence);
+      expectCliMcpEvidenceParity(evidence, response.structuredContent, path);
       expect(Buffer.compare(await readFile(path), bytes)).toBe(0);
     }
     await client.ping();

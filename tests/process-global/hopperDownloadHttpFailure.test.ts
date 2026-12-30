@@ -1,53 +1,229 @@
+import { createHash } from "node:crypto";
+import { sha256 } from "../support/sha256.js";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+
 import { afterEach, expect, it, vi } from "vitest";
 
 import { createDoctorHostFixture } from "../../src/application/Doctor.fixture.js";
-import { downloadHopperPackage } from "../../src/application/HopperDownload.js";
+import {
+  describeHopperRequestFailure,
+  downloadHopperPackage,
+  hopperRequestRecovery,
+  type HopperRequestFailure,
+} from "../../src/application/HopperDownload.js";
+import {
+  HOPPER_PUBLIC_KEY_URL,
+  HOPPER_RELEASES_URL,
+} from "../../src/application/HopperReleaseFeed.js";
 import {
   systemLinuxHopperInstallHost,
   type LinuxHopperInstallHost,
 } from "../../src/application/LinuxHopper.js";
+import { LinuxHopperPublisher } from "../../src/application/LinuxHopperPublisher.js";
 import { systemSetupHost } from "../../src/application/SetupHost.js";
+import type {
+  SetupFailureCode,
+  SetupHopperInstallResult,
+} from "../../src/application/SetupInstallFailure.js";
 import { ok } from "../../src/domain/result.js";
+import { createTestTempDirectory } from "../fixtures/temporaryDirectory.js";
 
-vi.mock("../../src/application/LinuxHopper.js", async (importOriginal) => ({
-  ...(await importOriginal<
-    typeof import("../../src/application/LinuxHopper.js")
-  >()),
-  systemLinuxHopperInstallHost: vi.fn(),
-}));
+vi.mock("../../src/application/LinuxHopper.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import("../../src/application/LinuxHopper.js")
+    >();
+  return {
+    ...actual,
+    systemLinuxHopperInstallHost: vi.fn(actual.systemLinuxHopperInstallHost),
+  };
+});
+
+const nativeFetch = globalThis.fetch;
 
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
-const url =
-  "https://www.hopperapp.com/downloader/public/Hopper-fixture-Linux-demo.deb";
-const generic =
-  "REA could not download or unpack the official Hopper package. Check network and filesystem access, then retry setup.";
+const debUrl =
+  "https://www.hopperapp.com:443/downloader/public/Hopper-6.6.1-Linux-demo.deb";
+const dmgUrl =
+  "https://www.hopperapp.com:443/downloader/public/Hopper-6.6.1-demo.dmg";
+const packageBytes = Buffer.from("fixture package");
+const sha1 = (bytes: Uint8Array) =>
+  createHash("sha1").update(bytes).digest("hex");
+const credentialed =
+  "https://fixture-user:fixture-secret@downloads.hopperapp.com/redirected";
 
-const installHost = (): LinuxHopperInstallHost => {
+const linuxRelease = (mainExeHash = "0".repeat(64)) => ({
+  version: "6.6.1",
+  filename: debUrl,
+  file_length: String(packageBytes.byteLength),
+  file_hash: sha1(packageBytes),
+  main_exe_hash: mainExeHash,
+  signature: "AA==",
+  public: "1" as const,
+  beta: "0" as const,
+});
+const feed = (mainExeHash?: string) =>
+  JSON.stringify({
+    "OS X": {
+      filename: dmgUrl,
+      file_length: String(packageBytes.byteLength),
+      file_hash: sha1(packageBytes),
+    },
+    "Ubuntu / Mint": linuxRelease(mainExeHash),
+  });
+
+const vendor = (
+  responses: Readonly<Record<string, () => Response | Promise<Response>>>,
+) => {
+  const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+    const respond = responses[String(input)];
+    if (respond === undefined && String(input) === credentialed)
+      return nativeFetch(input, init);
+    if (respond === undefined)
+      throw new Error(`Unexpected request ${String(input)}`);
+    return respond();
+  });
+  vi.stubGlobal("fetch", fetch);
+  return { fetch };
+};
+const failed = (status: number, cancel?: () => void) => () =>
+  new Response(new ReadableStream(cancel ? { cancel } : {}), {
+    status,
+  });
+
+const expectRequestFailure = (
+  result: SetupHopperInstallResult,
+  code: SetupFailureCode,
+  download: HopperRequestFailure,
+) => {
+  expect(result).toEqual({
+    status: "failed",
+    code,
+    remediation: `${describeHopperRequestFailure(download)} ${hopperRequestRecovery(download)}`,
+    download,
+  });
+  if (result.status !== "failed") throw new Error("Expected a setup failure");
+  expect(result.remediation).toContain(download.url);
+  if (download.kind === "http_status" && download.httpStatus !== undefined)
+    expect(result.remediation).toContain(`HTTP ${download.httpStatus}`);
+};
+
+const linuxDoctor = () =>
+  createDoctorHostFixture({
+    platform: "linux",
+    linuxDistribution: async () => ({
+      id: "ubuntu",
+      versionId: "24.04",
+      packageFamily: "deb",
+      hopperSetupSupported: true,
+    }),
+  });
+
+const installThroughSetup = async (
+  platform: "darwin" | "linux",
+  environment: Readonly<NodeJS.ProcessEnv> = {},
+) => {
+  const host = systemSetupHost(
+    platform === "linux"
+      ? linuxDoctor()
+      : createDoctorHostFixture({ platform: "darwin" }),
+    environment,
+  );
+  try {
+    return await host.installHopper(false);
+  } finally {
+    expect(await host.close?.()).toBeUndefined();
+  }
+};
+
+it.each([
+  {
+    platform: "darwin",
+    request: "release_feed",
+    code: "download_failed",
+    urls: [HOPPER_RELEASES_URL],
+    status: 503,
+  },
+  {
+    platform: "darwin",
+    request: "package",
+    code: "download_failed",
+    urls: [HOPPER_RELEASES_URL, dmgUrl],
+    status: 404,
+  },
+  {
+    platform: "linux",
+    request: "release_feed",
+    code: "download_failed",
+    urls: [HOPPER_RELEASES_URL],
+    status: 404,
+  },
+  {
+    platform: "linux",
+    request: "public_key",
+    code: "publisher_verification_failed",
+    urls: [HOPPER_RELEASES_URL, debUrl, HOPPER_PUBLIC_KEY_URL],
+    status: 503,
+  },
+] as const)(
+  "names the URL and HTTP $status of a failed $platform $request request and stops there",
+  async ({ platform, request, code, urls, status }) => {
+    const root = await createTestTempDirectory("rea-hopper-http-failure-");
+    const url = urls[urls.length - 1] ?? HOPPER_RELEASES_URL;
+    const cancel = vi.fn();
+    const { fetch } = vendor({
+      [HOPPER_RELEASES_URL]: () => new Response(feed()),
+      [debUrl]: () => new Response(packageBytes),
+      [url]: failed(status, cancel),
+    });
+    expectRequestFailure(
+      await installThroughSetup(platform, {
+        HOME: root,
+        XDG_CACHE_HOME: join(root, "cache"),
+      }),
+      code,
+      { request, url, kind: "http_status", httpStatus: status },
+    );
+    expect(fetch.mock.calls.map(([input]) => input)).toEqual(urls);
+    expect(cancel).toHaveBeenCalledOnce();
+  },
+);
+
+it("keeps a network failure distinct from an HTTP status in setup", async () => {
+  vendor({
+    [HOPPER_RELEASES_URL]: () => new Response(feed()),
+    [dmgUrl]: () => {
+      throw new TypeError("fetch failed", {
+        cause: new Error("getaddrinfo ENOTFOUND www.hopperapp.com"),
+      });
+    },
+  });
+  expectRequestFailure(await installThroughSetup("darwin"), "download_failed", {
+    request: "package",
+    url: dmgUrl,
+    kind: "network",
+    detail: "fetch failed: getaddrinfo ENOTFOUND www.hopperapp.com",
+  });
+});
+
+it("names the Linux package URL and HTTP status in the setup result", async () => {
+  const status = 404;
   const unexpected = vi.fn((): never => {
     throw new Error("Unexpected installation effect");
   });
-  return {
+  const host: LinuxHopperInstallHost = {
     distribution: async () => ({
       id: "ubuntu",
       versionId: "24.04",
       packageFamily: "deb",
       hopperSetupSupported: true,
     }),
-    release: async () =>
-      ok({
-        version: "fixture",
-        filename: url,
-        file_length: "1",
-        file_hash: "0".repeat(40),
-        main_exe_hash: "0".repeat(64),
-        signature: "AA==",
-        public: "1",
-        beta: "0",
-      }),
+    release: async () => ok(linuxRelease()),
     download: downloadHopperPackage,
     createTemporaryDirectory: unexpected,
     writeArchive: unexpected,
@@ -57,48 +233,59 @@ const installHost = (): LinuxHopperInstallHost => {
     launcherStatus: unexpected,
     cleanup: unexpected,
   };
-};
+  vi.mocked(systemLinuxHopperInstallHost).mockReturnValueOnce(host);
+  const cancel = vi.fn();
+  vendor({ [debUrl]: failed(status, cancel) });
+  expectRequestFailure(await installThroughSetup("linux"), "download_failed", {
+    request: "package",
+    url: debUrl,
+    kind: "http_status",
+    httpStatus: status,
+  });
+  expect(cancel).toHaveBeenCalledOnce();
+});
 
-const setupFailure = async () => {
-  vi.mocked(systemLinuxHopperInstallHost).mockReturnValue(installHost());
-  const host = systemSetupHost(
-    createDoctorHostFixture({ platform: "linux" }),
-    {},
+it("names the package URL and HTTP status when launch verification downloads the current release", async () => {
+  const status = 503;
+  const root = await createTestTempDirectory("rea-hopper-launch-download-");
+  const launcher = join(root, "Hopper");
+  await writeFile(launcher, "fixture launcher");
+  const launcherHash = sha256(Buffer.from("fixture launcher"));
+  vendor({
+    [HOPPER_RELEASES_URL]: () => new Response(feed(launcherHash)),
+    [debUrl]: failed(status),
+  });
+  const publisher = new LinuxHopperPublisher(
+    { XDG_CACHE_HOME: join(root, "cache") },
+    async () => "deb",
   );
   try {
-    return await host.installHopper(false);
-  } finally {
-    expect(await host.close?.()).toBeUndefined();
-  }
-};
-
-it.each([404, 503])(
-  "preserves HTTP %i from download through Linux setup diagnostics",
-  async (status) => {
-    const cancel = vi.fn();
-    const fetch = vi
-      .fn<typeof globalThis.fetch>()
-      .mockImplementation(
-        async () => new Response(new ReadableStream({ cancel }), { status }),
-      );
-    vi.stubGlobal("fetch", fetch);
-    expect(await downloadHopperPackage(url)).toEqual({
+    const inspected = await publisher.inspectLauncher(launcher);
+    expect(inspected).toMatchObject({
       ok: false,
-      bytes: new Uint8Array(),
-      httpStatus: status,
+      error: {
+        reason: "download",
+        download: {
+          request: "package",
+          url: debUrl,
+          kind: "http_status",
+          httpStatus: status,
+        },
+      },
     });
-    expect(await setupFailure()).toEqual({
-      status: "failed",
-      code: "download_failed",
-      remediation: `download: Package download returned HTTP ${status}. ${generic}`,
-    });
-    expect(fetch).toHaveBeenCalledTimes(2);
-    expect(cancel).toHaveBeenCalledTimes(2);
-  },
-);
+    if (inspected.ok || inspected.error.download === undefined)
+      throw new Error("Expected the failed package request");
+    expect(inspected.error.message).toBe(
+      describeHopperRequestFailure(inspected.error.download),
+    );
+    expect(inspected.error.message).toContain(`HTTP ${status}`);
+  } finally {
+    await publisher.close();
+  }
+});
 
 it.each([undefined, null, 0, 200, 600, 503.5, "503", Number.NaN])(
-  "keeps generic diagnostics when the failed response status is %s",
+  "omits an invalid failed-response status %s instead of reporting it",
   async (status) => {
     vi.stubGlobal(
       "fetch",
@@ -108,25 +295,146 @@ it.each([undefined, null, 0, 200, 600, 503.5, "503", Number.NaN])(
         return response;
       }),
     );
-    expect(await downloadHopperPackage(url)).toEqual({
+    expect(await downloadHopperPackage(debUrl)).toEqual({
       ok: false,
-      bytes: new Uint8Array(),
+      error: { url: debUrl, kind: "http_status" },
     });
-    expect(await setupFailure()).toEqual({
-      status: "failed",
-      code: "download_failed",
-      remediation: generic,
-    });
+    expectRequestFailure(
+      await installThroughSetup("darwin"),
+      "download_failed",
+      {
+        request: "release_feed",
+        url: HOPPER_RELEASES_URL,
+        kind: "http_status",
+      },
+    );
   },
 );
 
-it("keeps a successful download unchanged", async () => {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response("package")),
-  );
-  expect(await downloadHopperPackage(url)).toEqual({
-    ok: true,
-    bytes: Buffer.from("package"),
+it("chooses recovery by failure class: missing file, temporary service failure, refusal or unreachable host", () => {
+  const status = (httpStatus?: number) =>
+    hopperRequestRecovery(
+      httpStatus === undefined
+        ? { url: debUrl, kind: "http_status" }
+        : { url: debUrl, kind: "http_status", httpStatus },
+    );
+  const unreachable = hopperRequestRecovery({
+    url: debUrl,
+    kind: "network",
+    detail: "fetch failed",
+  });
+  expect(status(410)).toBe(status(404));
+  for (const transient of [408, 429, 500, 502, 504])
+    expect(status(transient)).toBe(status(503));
+  expect(status(undefined)).toBe(status(403));
+  expect(
+    hopperRequestRecovery({
+      url: debUrl,
+      kind: "timeout",
+      limit: "stalled",
+      timeoutMs: 30_000,
+      receivedBytes: 0,
+    }),
+  ).toBe(unreachable);
+  expect(
+    new Set([status(404), status(503), status(403), unreachable]).size,
+  ).toBe(4);
+});
+
+it.each([
+  { platform: "darwin", request: "package", url: dmgUrl },
+  { platform: "linux", request: "release_feed", url: HOPPER_RELEASES_URL },
+] as const)(
+  "refuses a credentialed redirect of the $request request without echoing its credentials",
+  async ({ platform, request, url }) => {
+    const { fetch } = vendor({
+      [HOPPER_RELEASES_URL]: () =>
+        url === HOPPER_RELEASES_URL
+          ? new Response(null, {
+              status: 302,
+              headers: { location: credentialed },
+            })
+          : new Response(feed()),
+      [dmgUrl]: () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: credentialed },
+        }),
+    });
+    const result = await installThroughSetup(platform);
+    expectRequestFailure(result, "download_failed", {
+      request,
+      url,
+      kind: "url_refused",
+      refusal: "credentials",
+    });
+    expect(JSON.stringify(result)).not.toMatch(/fixture-(user|secret)/u);
+    expect(fetch.mock.calls.map(([input]) => input)).not.toContain(
+      credentialed,
+    );
+  },
+);
+
+it("refuses a credentialed request URL before any request and reports it without userinfo", async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>();
+  vi.stubGlobal("fetch", fetch);
+  expect(
+    await downloadHopperPackage(
+      "https://fixture-user:fixture-secret@www.hopperapp.com/package",
+    ),
+  ).toEqual({
+    ok: false,
+    error: {
+      url: "https://www.hopperapp.com/package",
+      kind: "url_refused",
+      refusal: "credentials",
+    },
+  });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("keeps an observed HTTP status when its truncated body cannot be cancelled", async () => {
+  vendor({
+    [HOPPER_RELEASES_URL]: () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.error(new TypeError("terminated"));
+          },
+        }),
+        { status: 503 },
+      ),
+  });
+  expectRequestFailure(await installThroughSetup("darwin"), "download_failed", {
+    request: "release_feed",
+    url: HOPPER_RELEASES_URL,
+    kind: "http_status",
+    httpStatus: 503,
   });
 });
+
+it.each(["completed", "failed"] as const)(
+  "cancels the oversized body and retains the size limit when cleanup %s",
+  async (cleanup) => {
+    const cancel = vi.fn(() => {
+      if (cleanup === "failed") throw new TypeError("terminated");
+    });
+    vi.stubGlobal(
+      "fetch",
+      async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array(4));
+            },
+            cancel,
+          }),
+        ),
+    );
+    expect(await downloadHopperPackage(debUrl, { maxBytes: 3 })).toEqual({
+      ok: false,
+      error: { url: debUrl, kind: "response_too_large", maxBytes: 3 },
+    });
+    expect(cancel).toHaveBeenCalledOnce();
+  },
+);

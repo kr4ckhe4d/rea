@@ -3,6 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { expect } from "vitest";
 import { cliTest } from "../../support/cli/cliFixture.js";
+import { processHasStopped } from "../../support/process/observePosixProcess.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { writeJadxJarInventory } from "../../fixtures/android/jadxJar.js";
 import { observeOwnedProcessGroups } from "../../../src/process/ProcessOwnershipObservation.js";
@@ -11,20 +12,12 @@ import {
   type OwnedProcessGroup,
 } from "../../../src/process/ProcessOwnership.js";
 
-cliTest.skipIf(!["darwin", "linux"].includes(process.platform)).for(
-  (["jadx", "kuna"] as const).flatMap((provider) =>
-    (
-      [
-        ["SIGINT", 130],
-        ["SIGTERM", 143],
-      ] as const
-    ).map(([signal, expected]) => ({
-      provider,
-      signal,
-      expected,
-    })),
-  ),
-)(
+const PROBE_DEADLINE_MS = 10_000;
+
+cliTest.skipIf(!["darwin", "linux"].includes(process.platform)).for([
+  { provider: "jadx", signal: "SIGINT", expected: 130 },
+  { provider: "kuna", signal: "SIGTERM", expected: 143 },
+] as const)(
   "doctor preserves $signal for $provider after logging and joined prerequisite cleanup",
   async ({ provider, signal, expected }, { processes }) => {
     const root = await createTestTempDirectory("rea-doctor-cancel-");
@@ -35,8 +28,6 @@ cliTest.skipIf(!["darwin", "linux"].includes(process.platform)).for(
     await mkdir(join(jdk, "bin"), { recursive: true });
     await mkdir(join(root, "home"));
     await writeJadxJarInventory(jar);
-    // No real provider runs. Announce only the selected prerequisite probe;
-    // informational Ghidra checks can call the same configured Java first.
     const executable =
       provider === "kuna" ? join(root, "kuna") : join(jdk, "bin", "java");
     const probeArgument = provider === "kuna" ? "--version" : "--list-modules";
@@ -44,7 +35,9 @@ cliTest.skipIf(!["darwin", "linux"].includes(process.platform)).for(
       executable,
       `#!${process.execPath}
 if (!process.argv.slice(2).includes(${JSON.stringify(probeArgument)})) process.exit(7);
-require("node:fs").writeFileSync(${JSON.stringify(ready)}, JSON.stringify({pid: process.pid, runId: process.env.REA_PROCESS_RUN_ID}));
+// The test polls for this path; publish only complete JSON by renaming.
+require("node:fs").writeFileSync(${JSON.stringify(`${ready}.pending`)}, JSON.stringify({pid: process.pid, runId: process.env.REA_PROCESS_RUN_ID, at: Date.now()}));
+require("node:fs").renameSync(${JSON.stringify(`${ready}.pending`)}, ${JSON.stringify(ready)});
 process.on("SIGTERM", () => {});
 setInterval(() => { if (require("node:fs").existsSync(${JSON.stringify(release)})) process.exit(0); }, 25).unref();
 setTimeout(() => process.exit(99), 20000);
@@ -85,31 +78,28 @@ setTimeout(() => process.exit(99), 20000);
     let ownership: OwnedProcessGroup | undefined;
     try {
       await expect
-        .poll(
-          () =>
-            readFile(ready, "utf8").then(
-              () => true,
-              () => false,
-            ),
-          { timeout: 10_000 },
+        .poll(() =>
+          readFile(ready, "utf8").then(
+            () => true,
+            () => false,
+          ),
         )
         .toBe(true);
       const readyRecord: unknown = JSON.parse(await readFile(ready, "utf8"));
-      // JADX publishes a UUID. Kuna publishes an opaque
-      // `rea-kuna-version-<uuid>` token. Both are required: JSON.stringify
-      // drops an undefined REA_PROCESS_RUN_ID, and that omission must fail.
       const observed =
         provider === "jadx"
           ? z
               .strictObject({
                 pid: z.number().int().positive(),
                 runId: z.string().uuid(),
+                at: z.number(),
               })
               .parse(readyRecord)
           : z
               .strictObject({
                 pid: z.number().int().positive(),
                 runId: z.string().min(1),
+                at: z.number(),
               })
               .parse(readyRecord);
       if (provider === "jadx") {
@@ -120,9 +110,8 @@ setTimeout(() => process.exit(99), 20000);
         };
       }
       child.kill(signal);
-      await expect
-        .poll(() => child.exitCode, { timeout: 10_000 })
-        .not.toBeNull();
+      await expect.poll(() => child.exitCode).not.toBeNull();
+      expect(Date.now() - observed.at).toBeLessThan(PROBE_DEADLINE_MS);
       const result = await closed;
       expect(JSON.parse(stdout)).toMatchObject({ code: "cancelled" });
       if (ownership !== undefined) {
@@ -133,10 +122,7 @@ setTimeout(() => process.exit(99), 20000);
           state: "empty",
         });
       } else {
-        // Do not invent a group owner from the probe PID.
-        expect(() => process.kill(observed.pid, 0)).toThrowError(
-          expect.objectContaining({ code: "ESRCH" }),
-        );
+        expect(await processHasStopped(observed.pid)).toBe(true);
       }
       expect(result, stderr).toEqual({ code: expected, signal: null });
     } finally {

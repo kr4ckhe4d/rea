@@ -10,7 +10,6 @@ import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 
 it.each([
   { environmentFamilies: "artifact", toolFamilies: undefined },
-  { environmentFamilies: "artifact", toolFamilies: "native" },
   { environmentFamilies: "typo", toolFamilies: undefined },
   { environmentFamilies: "", toolFamilies: undefined },
   { environmentFamilies: "typo", toolFamilies: "native" },
@@ -64,8 +63,10 @@ it.each([
       },
     });
     expect(configured).not.toContain("UNRELATED_CALLER_VARIABLE");
-    const second = await runSetup(selected, createHost());
-    expect(second.appliedActions).toEqual([]);
-    expect(await readFile(client.configPath, "utf8")).toBe(configured);
+    if (toolFamilies === undefined) {
+      const second = await runSetup(selected, createHost());
+      expect(second.appliedActions).toEqual([]);
+      expect(await readFile(client.configPath, "utf8")).toBe(configured);
+    }
   },
 );

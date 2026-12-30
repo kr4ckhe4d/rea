@@ -1,15 +1,20 @@
 import { createHash } from "node:crypto";
-import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { expect, it } from "vitest";
+import { z } from "zod";
 
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+import { copyScriptsWithImports } from "../../support/scriptImportClosure.js";
 import {
   executeWorkflowFixture,
   workflowGit,
 } from "../../support/workflowGit.js";
+import { readWorkflow, stepsSchema } from "../../support/workflowSteps.js";
+import { listFixtureFiles } from "../../support/workspace/listFixtureFiles.js";
+import { writeFixtureFiles } from "../../support/workspace/writeFixtureFiles.js";
 
 const validator = fileURLToPath(
   new URL("../../../scripts/ci/verified-package.mjs", import.meta.url),
@@ -21,6 +26,7 @@ type FixtureOptions = {
   writeManifest?: boolean;
   version?: string;
   tag?: string;
+  publication?: boolean;
 };
 
 it("validates a tarball against the exact checkout and current workflow attempt", async () => {
@@ -38,26 +44,66 @@ it("validates a tarball against the exact checkout and current workflow attempt"
 it("rejects a workflow SHA that differs from the checked out HEAD", async () => {
   const fixture = await createFixture();
 
-  await expect(validate(fixture, "c".repeat(40))).rejects.toThrow();
+  await expectFailure(
+    fixture,
+    validate(fixture, "c".repeat(40)),
+    "Verified package checked out source SHA mismatch",
+  );
 });
 
 it.each([
-  ["wrong checkout SHA", { sourceSha: "c".repeat(40) }],
-  ["wrong workflow run", { runId: 124 }],
-  ["future workflow attempt", { runAttempt: 3 }],
-  ["wrong verifier platform", { platform: "darwin" }],
-  ["wrong verifier architecture", { architecture: "arm64" }],
-  ["wrong package digest", { sha256: "c".repeat(64) }],
-  ["old manifest schema", { schemaVersion: 1 }],
-  ["wrong package version", { packageVersion: "1.2.4" }],
-  ["wrong Node version", { nodeVersion: "v24.0.0" }],
-  ["wrong release channel", { releaseTag: "next" }],
-  ["invalid release channel", { releaseTag: "latest\noutput=injection" }],
-  ["invalid package version", { packageVersion: "invalid\noutput=injection" }],
-])("rejects %s", async (_label, override) => {
+  [
+    "wrong checkout SHA",
+    { sourceSha: "c".repeat(40) },
+    "Verified package source SHA mismatch",
+  ],
+  ["wrong workflow run", { runId: 124 }, "workflow run ID mismatch"],
+  [
+    "future workflow attempt",
+    { runAttempt: 3 },
+    "workflow run attempt is from the future",
+  ],
+  [
+    "wrong verifier platform",
+    { platform: "darwin" },
+    "verifier platform mismatch",
+  ],
+  [
+    "wrong verifier architecture",
+    { architecture: "arm64" },
+    "verifier architecture mismatch",
+  ],
+  [
+    "wrong package digest",
+    { sha256: "c".repeat(64) },
+    "tarball SHA-256 mismatch",
+  ],
+  ["old manifest schema", { schemaVersion: 1 }, "manifest schema version"],
+  [
+    "wrong package version",
+    { packageVersion: "1.2.4" },
+    "package version mismatch",
+  ],
+  [
+    "wrong Node version",
+    { nodeVersion: "v24.0.0" },
+    "Node.js version mismatch",
+  ],
+  ["wrong release channel", { releaseTag: "next" }, "release tag mismatch"],
+  [
+    "invalid release channel",
+    { releaseTag: "latest\noutput=injection" },
+    "manifest has an invalid release tag",
+  ],
+  [
+    "invalid package version",
+    { packageVersion: "invalid\noutput=injection" },
+    "package version mismatch",
+  ],
+])("rejects %s", async (_label, override, diagnostic) => {
   const fixture = await createFixture({ override });
 
-  await expect(validate(fixture)).rejects.toThrow();
+  await expectFailure(fixture, validate(fixture), diagnostic);
 });
 
 it("accepts an earlier successful attempt from the same workflow run", async () => {
@@ -69,19 +115,44 @@ it("accepts an earlier successful attempt from the same workflow run", async () 
 });
 
 it.each([
-  ["malformed manifest", "{"],
-  ["manifest with missing fields", JSON.stringify({ schemaVersion: 2 })],
-])("rejects %s", async (_label, contents) => {
+  [
+    "malformed manifest",
+    "{",
+    "Could not read verified package manifest: SyntaxError",
+  ],
+  [
+    "manifest with missing fields",
+    JSON.stringify({ schemaVersion: 2 }),
+    "manifest has missing or unknown fields",
+  ],
+])("rejects %s", async (_label, contents, diagnostic) => {
   const fixture = await createFixture({ manifestContents: contents });
 
-  await expect(validate(fixture)).rejects.toThrow();
+  await expectFailure(fixture, validate(fixture), diagnostic);
 });
 
 it("rejects an absent manifest", async () => {
   const fixture = await createFixture({ writeManifest: false });
 
-  await expect(validate(fixture)).rejects.toThrow();
+  await expectFailure(
+    fixture,
+    validate(fixture),
+    "Could not read verified package manifest: Error: ENOENT",
+  );
 });
+
+async function expectFailure(
+  fixture: Fixture,
+  operation: Promise<{ stdout: string; stderr: string }>,
+  diagnostic: string,
+) {
+  await expect(operation).rejects.toMatchObject({
+    code: 1,
+    stdout: "",
+    stderr: expect.stringContaining(diagnostic),
+  });
+  expect(await readFile(fixture.output, "utf8")).toBe("");
+}
 
 async function createFixture({
   override = {},
@@ -89,6 +160,7 @@ async function createFixture({
   writeManifest = true,
   version = "1.2.3",
   tag = "latest",
+  publication = false,
 }: FixtureOptions = {}) {
   const directory = await createTestTempDirectory("rea-verified-package-");
   await workflowGit(directory, ["init", "--initial-branch=main"]);
@@ -96,13 +168,58 @@ async function createFixture({
     join(directory, "package.json"),
     JSON.stringify({ name: "fixture", version }),
   );
-  await workflowGit(directory, ["add", "package.json"]);
+  const inputs = ["package.json"];
+  if (publication) {
+    inputs.push(
+      ".gitattributes",
+      ".nvmrc",
+      ".npmrc",
+      ...(await copyScriptsWithImports(
+        ["scripts/ci/prepare-npm-publication.mjs"],
+        directory,
+      )),
+    );
+    await writeFixtureFiles(directory, {
+      ".gitattributes": "* text=auto eol=lf\n",
+      ".nvmrc": `${process.versions.node}\n`,
+      ".npmrc": "engine-strict=true\n",
+      "src/main.ts": "excluded source",
+      "nested/package.json": "excluded duplicate",
+      "nested/scripts/ci/prepare-npm-publication.mjs": "excluded duplicate",
+    });
+  }
+  await workflowGit(directory, ["add", "."]);
   await workflowGit(directory, [
     "commit",
     "-m",
     "test: verified package fixture",
   ]);
   const sourceSha = await workflowGit(directory, ["rev-parse", "HEAD"]);
+  if (publication) {
+    const { jobs } = z
+      .object({ jobs: z.object({ publish: z.object({ steps: stepsSchema }) }) })
+      .parse(await readWorkflow("release.yml"));
+    const checkout = jobs.publish.steps.find((step) =>
+      step.uses?.startsWith("actions/checkout@"),
+    )?.with;
+    expect(checkout).toMatchObject({
+      ref: "${{ github.sha }}",
+      "persist-credentials": false,
+      "sparse-checkout-cone-mode": false,
+    });
+    await workflowGit(directory, [
+      "sparse-checkout",
+      "set",
+      "--no-cone",
+      ...z.string().parse(checkout?.["sparse-checkout"]).trim().split("\n"),
+    ]);
+    expect(
+      (await listFixtureFiles(directory)).filter(
+        (path) => !path.startsWith(".git/"),
+      ),
+    ).toEqual(inputs.toSorted());
+    expect(await workflowGit(directory, ["rev-parse", "HEAD"])).toBe(sourceSha);
+  }
   const artifactDirectory = join(directory, ".cache", "verified-package");
   await mkdir(artifactDirectory, { recursive: true });
   const archive = "verified tarball fixture";
@@ -155,21 +272,8 @@ function validate(fixture: Fixture, sourceSha = fixture.sourceSha) {
   );
 }
 
-// Run the actual issuer-side entrypoint outside the repository's node_modules tree.
-// This catches an accidental transitive dependency import rather than mocking it away.
 async function preparePublication(fixture: Fixture, published = "false") {
   const scripts = join(fixture.directory, "scripts", "ci");
-  await mkdir(scripts, { recursive: true });
-  for (const name of [
-    "prepare-npm-publication.mjs",
-    "qualified-package-envelope.mjs",
-    "npm-release-state.mjs",
-  ]) {
-    await copyFile(
-      new URL(`../../../scripts/ci/${name}`, import.meta.url),
-      join(scripts, name),
-    );
-  }
   if (published !== "retain")
     await writeFile(
       join(fixture.directory, "registry-state.json"),
@@ -196,6 +300,8 @@ import { readFile } from "node:fs/promises";
 import { prepareNpmPublication } from "./prepare-npm-publication.mjs";
 const state = JSON.parse(await readFile("registry-state.json", "utf8"));
 await prepareNpmPublication(async (url) => {
+  if (url === "https://registry.npmjs.org/rea-agents/" + Object.keys(state.body.versions)[0] && state.status === 404)
+    return new Response(null, { status: 404 });
   if (url !== "https://registry.npmjs.org/rea-agents") throw new Error("Unexpected registry origin");
   return Response.json(state.body, { status: state.status });
 });
@@ -223,7 +329,7 @@ it.each([
 ])(
   "prepares $tag publication without installed dependencies (already published: $published)",
   async ({ version, tag, published }) => {
-    const fixture = await createFixture({ version, tag });
+    const fixture = await createFixture({ version, tag, publication: true });
     await preparePublication(fixture, published);
     expect(await readFile(fixture.output, "utf8")).toBe(
       `tag=${tag}\npublished=${published}\n`,
@@ -232,27 +338,56 @@ it.each([
 );
 
 it.each([
-  ["old schema", { schemaVersion: 1 }],
-  ["wrong source", { sourceSha: "c".repeat(40) }],
-  ["wrong run", { runId: 124 }],
-  ["future attempt", { runAttempt: 3 }],
-  ["wrong Node", { nodeVersion: "v24.0.0" }],
-  ["wrong version", { packageVersion: "1.2.4" }],
-  ["wrong archive", { sha256: "c".repeat(64) }],
-  ["unknown channel", { releaseTag: "beta\noutput=injection" }],
+  ["old schema", { schemaVersion: 1 }, "manifest schema version"],
+  [
+    "wrong source",
+    { sourceSha: "c".repeat(40) },
+    "Verified package source SHA mismatch",
+  ],
+  ["wrong run", { runId: 124 }, "workflow run ID mismatch"],
+  [
+    "future attempt",
+    { runAttempt: 3 },
+    "workflow run attempt is from the future",
+  ],
+  ["wrong Node", { nodeVersion: "v24.0.0" }, "Node.js version mismatch"],
+  ["wrong version", { packageVersion: "1.2.4" }, "package version mismatch"],
+  ["wrong archive", { sha256: "c".repeat(64) }, "tarball SHA-256 mismatch"],
+  [
+    "unknown channel",
+    { releaseTag: "beta\noutput=injection" },
+    "manifest has an invalid release tag",
+  ],
 ] as const)(
   "refuses issuer-side %s without installed dependencies",
-  async (_label, override) => {
-    const fixture = await createFixture({ override });
-    await expect(preparePublication(fixture)).rejects.toThrow();
-    expect(await readFile(fixture.output, "utf8")).toBe("");
+  async (_label, override, diagnostic) => {
+    const fixture = await createFixture({ override, publication: true });
+    await expectFailure(fixture, preparePublication(fixture), diagnostic);
   },
 );
 
+it.each([
+  { version: "1.2.3", tag: "next" },
+  { version: "1.2.3-rc.1", tag: "latest" },
+])("refuses $version on $tag before querying npm", async ({ version, tag }) => {
+  const fixture = await createFixture({ version, tag, publication: true });
+  await expectFailure(
+    fixture,
+    preparePublication(fixture, "unknown"),
+    "Verified package release tag mismatch",
+  );
+});
+
 it("retains same-run reuse and rejects failed registry lookups", async () => {
-  const fixture = await createFixture({ override: { runAttempt: 1 } });
-  await expect(preparePublication(fixture, "unknown")).rejects.toThrow();
-  expect(await readFile(fixture.output, "utf8")).toBe("");
+  const fixture = await createFixture({
+    override: { runAttempt: 1 },
+    publication: true,
+  });
+  await expectFailure(
+    fixture,
+    preparePublication(fixture, "unknown"),
+    "npm registry lookup failed: HTTP 503",
+  );
   await preparePublication(fixture);
   expect(await readFile(fixture.output, "utf8")).toBe(
     "tag=latest\npublished=false\n",
@@ -260,13 +395,11 @@ it("retains same-run reuse and rejects failed registry lookups", async () => {
 });
 
 it("refreshes registry identity when an accepted upload reports a failed command", async () => {
-  const fixture = await createFixture();
+  const fixture = await createFixture({ publication: true });
   await preparePublication(fixture, "false");
   expect(await readFile(fixture.output, "utf8")).toBe(
     "tag=latest\npublished=false\n",
   );
-  // A fake npm producer accepts the archive, then fails before reporting success.
-  // The next publisher attempt must discover the committed registry state.
   await expect(
     executeWorkflowFixture(
       process.execPath,
@@ -292,13 +425,25 @@ process.exitCode = 1;
   );
 });
 
-it.each(["integrity", "channel"])(
+it.each([
+  [
+    "integrity",
+    "Published npm integrity differs from the original qualified package",
+  ],
+  [
+    "channel",
+    "Expected npm latest to select 1.2.3, observed missing; refusing to change an existing dist-tag",
+  ],
+])(
   "refuses existing registry %s drift before returning publication intent",
-  async (kind) => {
-    const fixture = await createFixture();
+  async (kind, diagnostic) => {
+    const fixture = await createFixture({ publication: true });
     if (kind === "integrity") fixture.integrity = "sha512-wrong";
     else fixture.tag = "next";
-    await expect(preparePublication(fixture, "true")).rejects.toThrow();
-    expect(await readFile(fixture.output, "utf8")).toBe("");
+    await expectFailure(
+      fixture,
+      preparePublication(fixture, "true"),
+      diagnostic,
+    );
   },
 );

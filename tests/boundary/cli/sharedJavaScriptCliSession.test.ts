@@ -1,3 +1,4 @@
+import { createDeferred } from "../../fixtures/deferred.js";
 import { EventEmitter, PassThrough } from "node:stream";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -18,8 +19,13 @@ import {
   encodeCliSessionFrame,
   MAX_CLI_SESSION_FRAME_BYTES,
 } from "../../support/cli/cliCommandSessionFrames.mjs";
-import { analyzeJavaScriptDirectory } from "../../support/cli/javascriptApplication.js";
+import {
+  analyzeJavaScriptDirectory,
+  writeSessionApp,
+} from "../../support/cli/javascriptApplication.js";
 import { writeFixtureFiles } from "../../support/workspace/writeFixtureFiles.js";
+
+const MOCK_SHUTDOWN_GRACE_MS = 1;
 
 const requestSchema = z.object({
   id: z.number(),
@@ -115,9 +121,36 @@ test("reads a CLI session frame delivered one byte at a time", () => {
   expect(frames).toEqual([{ id: 7, note: "x".repeat(64) }]);
 });
 
+test("reports an incomplete response frame when worker stdout ends", async () => {
+  const session = createCliCommandSession({
+    shutdownGraceMs: MOCK_SHUTDOWN_GRACE_MS,
+    spawnWorker: () =>
+      asCliProcess(
+        respondingProcess(42, (request, child) => {
+          const response = encodeCliSessionFrame({
+            id: request.id,
+            exitCode: 0,
+          });
+          child.stdout.end(response.subarray(0, -1));
+          child.exitCode = 0;
+          child.emit("exit", 0, null);
+          child.stdout.once("end", () => child.emit("close", 0, null));
+        }),
+      ),
+  });
+  try {
+    await expect(
+      session.run(command(["--version"], { PATH: "/usr/bin" })),
+    ).rejects.toThrow(/CLI session ended with an incomplete frame/u);
+  } finally {
+    await session.close();
+  }
+});
+
 test("stops an unready shared CLI process when the session closes", async () => {
   let spawned: FakeCliProcess | undefined;
   const session = createCliCommandSession({
+    shutdownGraceMs: MOCK_SHUTDOWN_GRACE_MS,
     spawnWorker: () => {
       spawned = fakeProcess(41);
       return asCliProcess(spawned);
@@ -147,6 +180,7 @@ test("stops an in-flight shared CLI command when the session closes", async () =
   let received = false;
   let spawned: FakeCliProcess | undefined;
   const session = createCliCommandSession({
+    shutdownGraceMs: MOCK_SHUTDOWN_GRACE_MS,
     spawnWorker: () => {
       const child = fakeProcess(42);
       spawned = child;
@@ -172,6 +206,7 @@ test("stops an in-flight shared CLI command when the session closes", async () =
 test("reuses one process and restarts it when the environment changes", async () => {
   let spawns = 0;
   const session = createCliCommandSession({
+    shutdownGraceMs: MOCK_SHUTDOWN_GRACE_MS,
     spawnWorker: (environment) => {
       spawns += 1;
       const child = fakeProcess(50 + spawns);
@@ -289,10 +324,7 @@ test("recovers after a shared CLI command exceeds its selected deadline", async 
 test("times out a shared CLI command whose stdin write callback stays pending", async () => {
   const children: FakeCliProcess[] = [];
   let releaseWrite: (() => void) | undefined;
-  let observeWrite: (() => void) | undefined;
-  const writing = new Promise<void>((resolve) => {
-    observeWrite = resolve;
-  });
+  const writing = createDeferred<void>();
   const session = createCliCommandSession({
     requestTimeoutMs: 20,
     shutdownGraceMs: 20,
@@ -305,7 +337,7 @@ test("times out a shared CLI command whose stdin write callback stays pending", 
       if (children.length === 0) {
         child.stdin._write = (_chunk, _encoding, callback) => {
           releaseWrite = () => callback();
-          observeWrite?.();
+          writing.resolve();
         };
       }
       children.push(child);
@@ -315,7 +347,7 @@ test("times out a shared CLI command whose stdin write callback stays pending", 
   const failed = expect(
     session.run(command(["stuck"], { PATH: "/usr/bin" })),
   ).rejects.toThrow(/did not respond/);
-  await writing;
+  await writing.promise;
   expect(releaseWrite).toEqual(expect.any(Function));
   await failed;
   expect(children[0]?.signalCode).not.toBeNull();
@@ -357,10 +389,7 @@ test("recovers after a shared CLI worker misses its selected readiness deadline"
 test("waits for the timed-out shared CLI worker to exit before starting its replacement", async () => {
   const children: FakeCliProcess[] = [];
   let releaseExit: (() => void) | undefined;
-  let observeStop: (() => void) | undefined;
-  const stopping = new Promise<void>((resolve) => {
-    observeStop = resolve;
-  });
+  const stopping = createDeferred<void>();
   const session = createCliCommandSession({
     requestTimeoutMs: 20,
     shutdownGraceMs: 100,
@@ -376,7 +405,7 @@ test("waits for the timed-out shared CLI worker to exit before starting its repl
         const stop = child.kill.bind(child);
         child.kill = (signal: NodeJS.Signals = "SIGTERM") => {
           releaseExit = () => stop(signal);
-          observeStop?.();
+          stopping.resolve();
           return true;
         };
       }
@@ -388,7 +417,7 @@ test("waits for the timed-out shared CLI worker to exit before starting its repl
     session.run(command(["stuck"], { PATH: "/usr/bin" })),
   ).rejects.toThrow(/did not respond/);
   const next = session.run(command(["next"], { PATH: "/usr/bin" }));
-  await stopping;
+  await stopping.promise;
   expect(children).toHaveLength(1);
   releaseExit?.();
   await stalled;
@@ -580,10 +609,7 @@ test("lets the shared CLI worker finish its resource cleanup before signaling", 
 test("shares one shared CLI cleanup attempt across concurrent close calls", async () => {
   let cleanupStarts = 0;
   let releaseExit: (() => void) | undefined;
-  let observeCleanup: (() => void) | undefined;
-  const cleaning = new Promise<void>((resolve) => {
-    observeCleanup = resolve;
-  });
+  const cleaning = createDeferred<void>();
   const signals: NodeJS.Signals[] = [];
   const session = createCliCommandSession({
     spawnWorker: () => {
@@ -597,7 +623,7 @@ test("shares one shared CLI cleanup attempt across concurrent close calls", asyn
           child.emit("exit", 0, null);
           child.emit("close", 0, null);
         };
-        observeCleanup?.();
+        cleaning.resolve();
       });
       const stop = child.kill.bind(child);
       child.kill = (signal: NodeJS.Signals = "SIGTERM") => {
@@ -611,7 +637,7 @@ test("shares one shared CLI cleanup attempt across concurrent close calls", asyn
   const first = session.close();
   const second = session.close();
   expect(second).toBe(first);
-  await cleaning;
+  await cleaning.promise;
   expect(cleanupStarts).toBe(1);
   expect(signals).toEqual([]);
   releaseExit?.();
@@ -624,6 +650,7 @@ test("shares one shared CLI cleanup attempt across concurrent close calls", asyn
 test("starts another process after the shared CLI process exits", async () => {
   const children: FakeCliProcess[] = [];
   const session = createCliCommandSession({
+    shutdownGraceMs: MOCK_SHUTDOWN_GRACE_MS,
     spawnWorker: () => {
       const child = fakeProcess(70 + children.length);
       children.push(child);
@@ -667,6 +694,7 @@ test("starts another process after the shared CLI process exits", async () => {
 test("retires a fatal worker before starting the next command", async () => {
   const events: string[] = [];
   const session = createCliCommandSession({
+    shutdownGraceMs: MOCK_SHUTDOWN_GRACE_MS,
     spawnWorker: () => {
       const generation = events.filter((event) =>
         event.startsWith("spawn"),
@@ -709,6 +737,7 @@ test("retires a fatal worker before starting the next command", async () => {
 test("retires a transport failure before the next command reuses the worker", async () => {
   const events: string[] = [];
   const session = createCliCommandSession({
+    shutdownGraceMs: MOCK_SHUTDOWN_GRACE_MS,
     spawnWorker: () => {
       const generation = events.filter((event) =>
         event.startsWith("spawn"),
@@ -725,8 +754,6 @@ test("retires a transport failure before the next command reuses the worker", as
       const stop = child.kill.bind(child);
       child.kill = (signal: NodeJS.Signals = "SIGTERM") => {
         events.push(`kill:${generation}`);
-        // Leave signalCode unset until a later turn. A synchronous SIGTERM
-        // does not update it, so reuse cannot depend on that field.
         queueMicrotask(() => {
           if (child.exitCode !== null || child.signalCode !== null) return;
           stop(signal);
@@ -753,6 +780,7 @@ test("retires a transport failure before the next command reuses the worker", as
 test("restarts the shared CLI process after the command limit", async () => {
   const children: FakeCliProcess[] = [];
   const session = createCliCommandSession({
+    shutdownGraceMs: MOCK_SHUTDOWN_GRACE_MS,
     commandLimit: 2,
     spawnWorker: () => {
       const child = respondingProcess(
@@ -783,6 +811,7 @@ test("restarts the shared CLI process after the command limit", async () => {
 test("restarts the shared CLI process after the resident-set limit", async () => {
   const children: FakeCliProcess[] = [];
   const session = createCliCommandSession({
+    shutdownGraceMs: MOCK_SHUTDOWN_GRACE_MS,
     commandLimit: 100,
     residentLimitBytes: 100,
     spawnWorker: () => {
@@ -811,6 +840,7 @@ test("restarts the shared CLI process after the resident-set limit", async () =>
 
 test("starts a new process after the real worker reports a fatal failure", async () => {
   const session = createCliCommandSession();
+  onTestFinished(() => session.close());
   const failed = await session.run({
     arguments: ["--version"],
     cwd: "/workspace/this-directory-does-not-exist",
@@ -830,6 +860,7 @@ test("starts a new process after the real worker reports a fatal failure", async
 });
 
 test("keeps a malformed JSON command's failure status and serves the next command", async () => {
+  const root = await createTestTempDirectory("rea-warm-cli-status-");
   const session = createCliCommandSession();
   onTestFinished(() => session.close());
   const environment = {
@@ -843,7 +874,6 @@ test("keeps a malformed JSON command's failure status and serves the next comman
   expect(failed.stdout).toContain("invalid_request");
   const worker = session.processId();
   expect(worker).toEqual(expect.any(Number));
-  const root = await createTestTempDirectory("rea-warm-cli-status-");
   await writeFixtureFiles(root, {
     "app.mjs": "export function current() { return 1; }\n",
   });
@@ -859,8 +889,10 @@ test("keeps a malformed JSON command's failure status and serves the next comman
 });
 
 test("closes the real JavaScript CLI worker through its resource cleanup", async () => {
+  const root = await createTestTempDirectory("rea-warm-cli-graceful-");
   let worker: ChildProcessWithoutNullStreams | undefined;
   const session = createCliCommandSession({
+    shutdownGraceMs: 5_000,
     spawnWorker: (environment) => {
       worker = spawn(
         process.execPath,
@@ -882,7 +914,6 @@ test("closes the real JavaScript CLI worker through its resource cleanup", async
     },
   });
   onTestFinished(() => session.close());
-  const root = await createTestTempDirectory("rea-warm-cli-graceful-");
   await writeFixtureFiles(root, {
     "app.mjs": "export function current() { return 1; }\n",
   });
@@ -899,19 +930,13 @@ test("closes the real JavaScript CLI worker through its resource cleanup", async
   expect(worker?.exitCode).toBeNull();
   expect(worker?.signalCode).toBeNull();
   await session.close();
-  expect(worker?.exitCode).toBe(0);
+  expect(
+    worker?.exitCode,
+    `worker signal after cleanup: ${String(worker?.signalCode)}`,
+  ).toBe(0);
   expect(worker?.signalCode).toBeNull();
   expect(session.processId()).toBeUndefined();
 });
-
-const requireSharedCli = (cli: {
-  sharedCliRun?: (invocation: CliInvocation) => Promise<CliResult>;
-}): ((invocation: CliInvocation) => Promise<CliResult>) => {
-  const run = cli.sharedCliRun;
-  if (run === undefined)
-    throw new Error("cliTest did not provide a shared CLI session");
-  return run;
-};
 
 const normalized = (result: CliResult) =>
   z
@@ -925,26 +950,15 @@ const analyzeArguments = (root: string): readonly string[] => [
   "json",
 ];
 
-const writeApplication = async (prefix: string): Promise<string> => {
-  const root = await createTestTempDirectory(prefix);
-  await writeFixtureFiles(root, {
-    "package.json": JSON.stringify({ main: "main.cjs" }),
-    "main.cjs":
-      'const { BrowserWindow } = require("electron"); new BrowserWindow().loadFile("index.html");',
-    "index.html": "page",
-  });
-  return root;
-};
-
 cliTest(
   "matches a fresh CLI process and reuses that process for the same environment",
   async ({ cli, cliCommandSession }) => {
-    const sharedCliRun = requireSharedCli(cli);
     const fresh = await cli.run({
+      freshProcess: true,
       arguments: ["--version"],
       environment: { REA_LOG_LEVEL: "silent" },
     });
-    const shared = await sharedCliRun({
+    const shared = await cli.run({
       arguments: ["--version"],
       environment: { REA_LOG_LEVEL: "silent" },
     });
@@ -953,7 +967,7 @@ cliTest(
     expect(shared.stderr).toBe(fresh.stderr);
     const pid = cliCommandSession.processId();
     expect(pid).toEqual(expect.any(Number));
-    const again = await sharedCliRun({
+    const again = await cli.run({
       arguments: ["--version"],
       environment: { REA_LOG_LEVEL: "silent" },
     });
@@ -961,10 +975,11 @@ cliTest(
     expect(cliCommandSession.processId()).toBe(pid);
 
     const freshInvalid = await cli.run({
+      freshProcess: true,
       arguments: ["--version"],
       environment: { REA_LOG_LEVEL: "not-a-level" },
     });
-    const sharedInvalid = await sharedCliRun({
+    const sharedInvalid = await cli.run({
       arguments: ["--version"],
       environment: { REA_LOG_LEVEL: "not-a-level" },
     });
@@ -974,7 +989,7 @@ cliTest(
     expect(sharedInvalid.stderr).toBe(freshInvalid.stderr);
     expect(cliCommandSession.processId()).not.toBe(pid);
 
-    const restored = await sharedCliRun({
+    const restored = await cli.run({
       arguments: ["--version"],
       environment: { REA_LOG_LEVEL: "silent" },
     });
@@ -987,13 +1002,13 @@ cliTest(
 cliTest(
   "reuses one CLI process across JavaScript application directories",
   async ({ cli, cliCommandSession }) => {
-    const sharedCliRun = requireSharedCli(cli);
-    const firstRoot = await writeApplication("rea-shared-cli-");
+    const firstRoot = await writeSessionApp("rea-shared-cli-");
     const fresh = await cli.run({
+      freshProcess: true,
       arguments: analyzeArguments(firstRoot),
       environment: { REA_LOG_LEVEL: "silent" },
     });
-    const shared = await sharedCliRun({
+    const shared = await cli.run({
       arguments: analyzeArguments(firstRoot),
       environment: { REA_LOG_LEVEL: "silent" },
     });
@@ -1002,12 +1017,13 @@ cliTest(
     const pid = cliCommandSession.processId();
     expect(pid).toEqual(expect.any(Number));
 
-    const secondRoot = await writeApplication("rea-shared-cli-next-");
+    const secondRoot = await writeSessionApp("rea-shared-cli-next-");
     const freshNext = await cli.run({
+      freshProcess: true,
       arguments: analyzeArguments(secondRoot),
       environment: { REA_LOG_LEVEL: "silent" },
     });
-    const sharedNext = await sharedCliRun({
+    const sharedNext = await cli.run({
       arguments: analyzeArguments(secondRoot),
       environment: { REA_LOG_LEVEL: "silent" },
     });

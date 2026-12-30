@@ -31,11 +31,13 @@ it("parses command names containing parentheses and retains native relation fact
     parseLinuxProcessStat(statRecord({ command: "worker ) old ) name" })),
   ).toEqual({
     pid: 42,
+    name: "worker ) old ) name",
     startTime: "987654",
     lifecycle: "non-zombie",
     parentPid: 17,
     processGroupId: 18,
     sessionId: 19,
+    kernelThread: false,
   });
 });
 
@@ -48,8 +50,6 @@ it("accepts zero parent, process-group, and session IDs as native facts", () => 
 });
 
 it("retains identity when Linux teardown reports unavailable group and session IDs", () => {
-  // Linux v6.8 fs/proc/array.c: do_task_stat initializes pgid/sid to -1
-  // and only replaces them while lock_task_sighand succeeds.
   expect(
     parseLinuxProcessStat(
       statRecord({
@@ -62,30 +62,25 @@ it("retains identity when Linux teardown reports unavailable group and session I
     ),
   ).toEqual({
     pid: 42,
+    name: "worker",
     startTime: "987654",
     lifecycle: "dead",
     parentPid: 0,
     processGroupId: -1,
     sessionId: -1,
+    kernelThread: false,
   });
-  expect(
-    parseLinuxProcessStat(statRecord({ processGroupId: "-2" })),
-  ).toBeUndefined();
-  expect(
-    parseLinuxProcessStat(statRecord({ sessionId: "-2" })),
-  ).toBeUndefined();
 });
 
-it("distinguishes zombie lifecycle and rejects malformed or missing identity fields", () => {
-  expect(parseLinuxProcessStat(statRecord({ state: "Z" }))?.lifecycle).toBe(
-    "zombie",
-  );
-  expect(parseLinuxProcessStat("(worker) S 1 2 3")).toBeUndefined();
-  expect(parseLinuxProcessStat(statRecord({ pid: "0" }))).toBeUndefined();
-  expect(parseLinuxProcessStat(statRecord({ state: "??" }))).toBeUndefined();
-  expect(parseLinuxProcessStat(statRecord({ startTime: "not-a-number" }))).toBe(
-    undefined,
-  );
+it.each([
+  ["missing PID", statRecord({ pid: "" })],
+  ["PID zero", statRecord({ pid: "0" })],
+  ["malformed state", statRecord({ state: "??" })],
+  ["malformed start time", statRecord({ startTime: "not-a-number" })],
+  ["invalid group sentinel", statRecord({ processGroupId: "-2" })],
+  ["invalid session sentinel", statRecord({ sessionId: "-2" })],
+])("rejects a native stat record with %s", (_reason, record) => {
+  expect(parseLinuxProcessStat(record)).toBeUndefined();
 });
 
 it.each(["R", "S", "D"])(
@@ -100,12 +95,16 @@ it.each(["R", "S", "D"])(
   },
 );
 
-it.each(["Z", "X", "x"])(
+it.each([
+  ["Z", "zombie"],
+  ["X", "dead"],
+  ["x", "dead"],
+])(
   "recognizes terminal native state %s independently of flags",
-  (state) => {
+  (state, expected) => {
     expect(
       parseLinuxProcessStat(statRecord({ state, flags: "invalid" }))?.lifecycle,
-    ).toBe(state === "Z" ? "zombie" : "dead");
+    ).toBe(expected);
   },
 );
 
@@ -114,11 +113,27 @@ it.each(["invalid", "-1", "4.1", "9007199254740992"])(
   (flags) => {
     expect(parseLinuxProcessStat(statRecord({ flags }))).toEqual({
       pid: 42,
+      name: "worker",
       startTime: "987654",
       lifecycle: undefined,
       parentPid: 17,
       processGroupId: 18,
       sessionId: 19,
+      kernelThread: undefined,
+    });
+  },
+);
+
+it.each([
+  ["2097408", true, "non-zombie"],
+  ["2097156", true, "exiting"],
+  ["4", false, "exiting"],
+] as const)(
+  "distinguishes kernel threads from exiting processes for flags %s",
+  (flags, kernelThread, lifecycle) => {
+    expect(parseLinuxProcessStat(statRecord({ flags }))).toMatchObject({
+      kernelThread,
+      lifecycle,
     });
   },
 );
